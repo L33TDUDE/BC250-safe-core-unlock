@@ -150,6 +150,7 @@ cat <<TXT
   ${Bd}3. Apply the results${R}   sudo bc250-7c finalize    then reboot
 
   Check progress any time:   sudo bc250-7c status
+  A factory core misbehaving too?   sudo bc250-7c autotest --all   (tests those as well)
 TXT
 echo; echo "$HELP"; echo
 if [ -t 0 ] && [ -t 1 ]; then

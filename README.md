@@ -167,10 +167,11 @@ That is it. From now on it unlocks again on every cold boot, by itself.
 |---|---|
 | `sudo bc250-7c status` | Dashboard: what is on, what is tested, and **the next step** |
 | `sudo bc250-7c autotest [seconds]` | Test the extra cores one at a time (default 600 s each) |
+| `sudo bc250-7c autotest --all` | Also test the 6 factory cores, so a bad one can be switched off too ([details](#bonus-test-the-factory-cores-too-v11)) |
 | `sudo bc250-7c finalize` | Apply the test results, then reboot |
-| `sudo bc250-7c retest [core]` | Forget results and test again (all cores, or one: `retest 3`) |
+| `sudo bc250-7c retest [core]` | Forget results and test again (all cores, or one: `retest 3`; `retest --all` includes the stock cores) |
 | `sudo bc250-7c detect` | Show your board's factory layout and which cores are fused off |
-| `sudo bc250-7c help` | Short help |
+| `sudo bc250-7c help` | Short help (`--version` shows the version) |
 
 **Switch it off temporarily** (no uninstall needed):
 
@@ -180,6 +181,27 @@ sudo rm /etc/bc250-7c.disable        # turn it back on
 ```
 
 Or add `bc250.7c=off` to the kernel command line for a single boot.
+
+### Bonus: test the factory cores too (v1.1)
+
+Say one of your **factory** cores is the faulty one. The BIOS can only give you 6 cores or all 8, so you can't
+keep the two extra cores and drop just that one. This tool can: unlock everything, then keep the bad core
+switched off, for **7 cores / 14 threads**.
+
+```bash
+sudo bc250-7c autotest --all     # sets up test mode (parks the untested cores) and offers a reboot
+# ...after the reboot...
+sudo bc250-7c autotest --all     # tests each core, one at a time
+sudo bc250-7c finalize           # switch off whatever failed, then reboot
+```
+
+- Cores **don't have to come in pairs**. Any single core can be off; only both threads of a core go together.
+- **Core 0 can't be tested or switched off.** It is the boot CPU. If core 0 is the faulty one, this method can't help.
+- While testing, the untested cores are switched off, so the machine feels slow until you finish.
+- A bad stock core can only be parked **after the unlock**. If both extra cores fail, the unlock stays off and a
+  bad stock core keeps running, exactly as it does on any stock board.
+- Results you already have are kept, so cores 3 and 7 are not tested again.
+- A freeze during a test is handled the same way as for the extra cores: PSU off for 60 s, boot, rerun `autotest`.
 
 ## Troubleshooting
 
