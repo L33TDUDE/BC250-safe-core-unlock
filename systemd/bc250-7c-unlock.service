@@ -1,0 +1,18 @@
+[Unit]
+Description=BC-250: write 7/8-core mask once per cold boot (guarded), warm-reboot to apply
+DefaultDependencies=no
+After=local-fs.target
+RequiresMountsFor=/var/lib/bc250-7c /usr/local/lib/bc250-7c
+Before=bc250-cpu-online.service cyan-skillfish-governor-smu.service bc250-smu-oc.service sysinit.target
+ConditionPathExists=!/etc/bc250-7c.disable
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/bc250-7c/bc250-7c run
+TimeoutStartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bc250-7c
+
+[Install]
+WantedBy=sysinit.target

@@ -1,0 +1,158 @@
+#!/bin/bash
+# bc250-7c installer. Usage: sudo ./install.sh [--check] [--test-seconds N]
+#   --check   preflight only, change nothing
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+CHECK=0; SECS=600
+while [ $# -gt 0 ]; do
+  case $1 in --check) CHECK=1;; --test-seconds) shift; SECS=${1:?};; *) echo "unknown arg $1"; exit 2;; esac; shift
+done
+UP_UNLOCK_URL=https://raw.githubusercontent.com/rw-r-r-0644/bc250-core-unlock/569785a36bd19008f8d83eb91c0b3ee80596c430/bc250-unlock-cores.py
+UP_UNLOCK_SHA=b52bdcc14012c9dd222ebc71b4df11c3e976824a129f01f026bcc38c5482ccc5
+UP_ONLINE_URL=https://raw.githubusercontent.com/evilpotato/bc250-partial-core-unlock/7fdb11991a50da3aef1350a53df2bde576f60858/sbin/bc250-cpu-online
+UP_ONLINE_SHA=df8ec6d28d85384feb07037abdb5d69bb49439a7fe4fe40d5ec567199a191222
+LIB=/usr/local/lib/bc250-7c
+H="python3 -I $HERE/bin/bc250-7c"
+
+if [ -t 1 ]; then C=$'\033[36m'; Y=$'\033[33m'; D=$'\033[2m'; R=$'\033[0m'; else C=; Y=; D=; R=; fi
+HELP="${D}Need help?
+     @l33tguy   https://x.com/l33tguy
+     Discord    https://rarewojak.com/discord${R}"
+
+# fused-off cores of THIS board (cleared bits of the factory mask); default 3 7 until detected
+EXTRAS="3 7"
+if [ "$(id -u)" = 0 ] && command -v python3 >/dev/null; then
+  d=$(python3 -I "$HERE/bin/bc250-7c" extras 2>/dev/null); [ -n "$d" ] && EXTRAS=$d
+fi
+row() { local o="" i; for i in "$@"; do case " $EXTRAS " in *" $i "*) o+="[ $i?  ]";; *) o+="[core$i]";; esac; done; printf '%s' "$o"; }
+banner() {
+cat <<ART
+${C}
+   ____   ____ ____  ____   ___        _____ ____
+  | __ ) / ___|___ \| ___| / _ \      |___  / ___|
+  |  _ \| |     __) |___ \| | | |_____   / / |
+  | |_) | |___ / __/ ___) | |_| |_____| / /| |___
+  |____/ \____|_____|____/ \___/       /_/  \____|
+${R}${Y}     .:: more CPU cores. tested. automatic. ::.${R}
+${D}   +--------------------------------------------+
+   |  $(row 0 1 2 3)  CCX0        |
+   |  $(row 4 5 6 7)  CCX1        |
+   +--------------------------------------------+${R}
+   ${HELP}
+ART
+}
+banner
+
+if [ -t 1 ]; then Gn=$'\033[32m'; Rd=$'\033[31m'; Yl=$'\033[33m'; Bd=$'\033[1m'; else Gn=; Rd=; Yl=; Bd=; fi
+ok()   { echo "  ${Gn}[ OK ]${R} $*"; }
+info() { echo "  ${D}[ .. ]${R} $*"; }
+warn() { echo "  ${Yl}[WARN]${R} $*" >&2; }
+die()  { echo "  ${Rd}[FAIL]${R} $*" >&2; echo >&2; echo "$HELP" >&2; exit 1; }
+STEP=0; TOTAL=5
+step() { STEP=$((STEP+1)); echo; echo "${Bd}[$STEP/$TOTAL] $*${R}"; }
+fetch() { # url sha dest
+  curl -fsSL "$1" -o "$3.tmp" || die "download failed: $1"
+  [ "$(sha256sum "$3.tmp" | cut -d' ' -f1)" = "$2" ] || { rm -f "$3.tmp"; die "checksum mismatch for $1 (file changed upstream; refusing to install it)"; }
+  mv "$3.tmp" "$3"
+}
+
+(( CHECK )) || [ "$(id -u)" = 0 ] || die "Please run with sudo:  sudo ./install.sh"
+
+# ---------------------------------------------------------------- 1. preflight
+step "Checking your board"
+[ "$(id -u)" = 0 ] || warn "not root: skipping the core-mask check"
+grep -qm1 'AMD BC-250' /proc/cpuinfo && ok "AMD BC-250 detected" || die "This is not an AMD BC-250."
+command -v systemctl >/dev/null && ok "systemd found" || die "systemd is required."
+command -v python3 >/dev/null && ok "python3 found" || die "python3 is required."
+command -v curl >/dev/null && ok "curl found" || die "curl is required."
+command -v stress-ng >/dev/null && ok "stress-ng found (used to test the CPU cores)" || die "stress-ng is required for the core test. Install it with your package manager, then run this again."
+for u in cyan-skillfish-governor-smu.service bc250-smu-oc.service; do
+  systemctl is-active --quiet "$u" && info "$u is running: fine, the unlock runs before it at boot and never at the same time."
+done
+BL=none
+if [ -f /etc/default/limine ] && command -v limine-update >/dev/null; then BL=limine; ok "Limine bootloader found (set up automatically)"
+else info "Bootloader is not Limine: you will need to add 'maxcpus=1' to the kernel options yourself."; fi
+MASK=unknown
+if [ "$(id -u)" = 0 ]; then
+  out=$($H detect 2>&1) || die "$(echo "$out" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//')"
+  echo "$out"
+  EX=$($H extras 2>/dev/null); [ -n "$EX" ] && EXTRAS=$EX
+  MASK=$($H status 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | sed -n 's/^ *Core mask now *\(0x[0-9A-F]*\).*/\1/p')
+fi
+(( CHECK )) && { echo; ok "Preflight passed. Nothing was changed (--check)."; exit 0; }
+
+# ---------------------------------------------------------------- consent
+echo
+echo "  ${Bd}Read this first${R}"
+cat <<TXT
+  This switches on the CPU cores that were disabled at the factory
+  (on your board: CPU core(s) $EXTRAS). Many of them are defective.
+
+    * Each core is tested first, and only cores that pass are kept.
+    * A bad core can freeze the machine. The fix is always the same:
+      power off at the PSU for 60 s, boot, and run the test again.
+    * The change is NOT permanent: a cold boot always returns to stock.
+    * Back up anything important before you continue.
+TXT
+[ "$EXTRAS" = "3 7" ] || echo "  Note: your fused-off CPU cores ($EXTRAS) differ from the common 3 and 7; the upstream unlock script's own 0x77 check is bypassed (-f) once you agree."
+echo
+read -r -p '  Type "I understand" to continue: ' a; [ "$a" = "I understand" ] || die "Cancelled. Nothing was changed."
+
+# ---------------------------------------------------------------- 2. kernel option
+step "Kernel safety option (maxcpus=1)"
+NEEDREBOOT=0
+if grep -qw 'maxcpus=1' /proc/cmdline; then ok "already set"
+else
+  case $BL in
+    limine)
+      grep -q 'maxcpus=1' /etc/default/limine || { cp -n /etc/default/limine /etc/default/limine.bak.bc250-7c
+        echo 'KERNEL_CMDLINE[default]+=" maxcpus=1"   # added by bc250-7c' >> /etc/default/limine
+        touch /var/lib/bc250-7c.limine-added 2>/dev/null; }
+      limine-update >/dev/null || die "limine-update failed"
+      ok "added to Limine (backup: /etc/default/limine.bak.bc250-7c)"; NEEDREBOOT=1 ;;
+    *) die "Add 'maxcpus=1' to your kernel command line (grubby / rpm-ostree kargs / grub config), reboot, then run this again." ;;
+  esac
+fi
+
+# ---------------------------------------------------------------- 3. download
+step "Downloading and verifying the unlock tools"
+install -d "$LIB" /var/lib/bc250-7c/test /usr/local/sbin
+fetch "$UP_UNLOCK_URL" "$UP_UNLOCK_SHA" "$LIB/bc250-unlock-cores.py"; ok "unlock script  (rw-r-r-0644/bc250-core-unlock, checksum verified)"
+fetch "$UP_ONLINE_URL" "$UP_ONLINE_SHA" /usr/local/sbin/bc250-cpu-online; ok "CPU onliner   (evilpotato/bc250-partial-core-unlock, checksum verified)"
+chmod 0755 /usr/local/sbin/bc250-cpu-online; chmod 0644 "$LIB/bc250-unlock-cores.py"
+
+# ---------------------------------------------------------------- 4. install
+step "Installing"
+install -m 0755 "$HERE/bin/bc250-7c" "$LIB/bc250-7c"; ln -sf "$LIB/bc250-7c" /usr/local/sbin/bc250-7c
+python3 -I "$LIB/bc250-7c" record >/dev/null || die "could not save the factory core mask"; ok "factory core mask saved"
+PK=""; for c in $EXTRAS; do PK="$PK $((2*c)) $((2*c+1))"; done; PK=${PK# }
+[ -f /etc/bc250-cpu-online.conf ] && cp -n /etc/bc250-cpu-online.conf /etc/bc250-cpu-online.conf.bak.bc250-7c
+echo "PARKED_APICS=\"$PK\"" > /etc/bc250-cpu-online.conf; ok "test mode: extra CPU cores parked until they pass"
+install -m 0644 "$HERE/systemd/bc250-7c-unlock.service" /etc/systemd/system/
+install -m 0644 "$HERE/systemd/bc250-cpu-online.service" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable bc250-7c-unlock.service bc250-cpu-online.service >/dev/null 2>&1 && ok "boot services enabled"
+echo "$SECS" > /var/lib/bc250-7c/test-seconds
+
+# ---------------------------------------------------------------- 5. what next
+step "Done. Here is what happens next"
+cat <<TXT
+
+  ${Bd}1. Reboot${R}$([ "$NEEDREBOOT" = 1 ] && echo " (needed: the kernel option was just added)")
+     On a cold boot you will see TWO boots in a row. That is the unlock,
+     it is normal and takes about 30 seconds extra.
+
+  ${Bd}2. Test the CPU cores${R}   sudo bc250-7c autotest $SECS
+     Close Steam and games first. If the machine freezes: power off at the
+     PSU for 60 s, boot, and run the same command again. A freeze means the
+     core is bad, and it is recorded as such.
+
+  ${Bd}3. Apply the results${R}   sudo bc250-7c finalize    then reboot
+
+  Check progress any time:   sudo bc250-7c status
+TXT
+echo; echo "$HELP"; echo
+if [ -t 0 ] && [ -t 1 ]; then
+  read -r -p "  Reboot now? [Y/n] " a
+  case "${a:-Y}" in [Yy]*) echo "  Syncing and rebooting..."; sync; systemctl reboot ;; *) echo "  OK. Reboot when you are ready:  sudo reboot" ;; esac
+fi

@@ -1,0 +1,529 @@
+#!/usr/bin/python3 -I
+"""bc250-7c: partial CPU core unlock helper for the AMD BC-250 (use 1 or 2 of the 2 fused-off CPU cores).
+
+Subcommands (run as root):
+  detect                 show factory mask and which cores are fused off (the "extra" cores)
+  status                 show mask, parked cores, test results
+  run                    (boot service) write core mask 0xFF once per cold boot, then warm-reboot
+  confirm                (boot service) clear the attempt marker after a good 0xFF boot
+  autotest [SECONDS]     test the two extra cores (3 and 7) one at a time; resumable after hangs
+  finalize               turn test results into PARKED_APICS in /etc/bc250-cpu-online.conf
+
+Fail-safe design: see README.  Kill switch: bc250.7c=off on the kernel line, or /etc/bc250-7c.disable.
+"""
+import os, sys, struct, hashlib, subprocess, time, re
+
+STATE = "/var/lib/bc250-7c"
+MARK = STATE + "/attempt"
+TESTDIR = STATE + "/test"
+LIB = "/usr/local/lib/bc250-7c"
+UPSTREAM = LIB + "/bc250-unlock-cores.py"
+# pinned: https://github.com/rw-r-r-0644/bc250-core-unlock @ 569785a (MIT)
+UPSTREAM_SHA256 = "b52bdcc14012c9dd222ebc71b4df11c3e976824a129f01f026bcc38c5482ccc5"
+MASK_REG = 0x5A870
+CONF = "/etc/bc250-cpu-online.conf"
+FACTORY = STATE + "/factory-mask"    # core mask as shipped (the register reads 0xFF after an unlock)
+
+
+def log(msg):
+    print("bc250-7c: " + msg, flush=True)
+
+
+# ---------------------------------------------------------------- terminal UI
+TTY = sys.stdout.isatty()
+G, Y_, RD, DM, BD, RS = (("\033[32m", "\033[33m", "\033[31m", "\033[2m", "\033[1m", "\033[0m") if TTY else ("",) * 6)
+WH = "\033[1;97m" if TTY else ""      # bright white (progress bar)
+TAGS = {"ok": G + "[ OK ]", "bad": RD + "[FAIL]", "warn": Y_ + "[WARN]", "info": DM + "[ .. ]", "run": Y_ + "[ >> ]"}
+
+
+def say(kind, msg):
+    print("  %s%s %s" % (TAGS[kind], RS, msg), flush=True)
+
+
+def box(title, sub=None, width=56):
+    print()
+    print("  +" + "-" * width + "+")
+    print("  | " + (BD + title + RS) + " " * (width - 1 - len(title)) + "|")
+    if sub:
+        print("  | " + (DM + sub + RS) + " " * (width - 1 - len(sub)) + "|")
+    print("  +" + "-" * width + "+")
+
+
+def kv(label, value, indent=2):
+    print("%s%s%-28s%s %s" % (" " * indent, DM, label, RS, value))
+
+
+def need_root():
+    if os.geteuid() != 0:
+        sys.exit("  This needs root. Run it with sudo, e.g.:  sudo bc250-7c %s" % (sys.argv[1] if len(sys.argv) > 1 else "status"))
+
+
+def threads(online):
+    n = 0
+    for part in online.strip().split(","):
+        if "-" in part:
+            lo, hi = part.split("-"); n += int(hi) - int(lo) + 1
+        elif part:
+            n += 1
+    return n
+
+
+def read_mask():
+    fd = os.open("/sys/bus/pci/devices/0000:00:00.0/config", os.O_RDWR)
+    try:
+        os.pwrite(fd, struct.pack("<I", MASK_REG), 0xB8)
+        return struct.unpack("<I", os.pread(fd, 4, 0xBC))[0] & 0xFF
+    finally:
+        os.close(fd)
+
+
+def cmdline():
+    return open("/proc/cmdline").read().split()
+
+
+def parked():
+    """Return list of parked APIC ids as strings, [] for 'none', None if not configured."""
+    try:
+        for line in open(CONF):
+            line = line.strip()
+            if line.startswith("PARKED_APICS="):
+                v = line.split("=", 1)[1].strip().strip('"').strip()
+                return [] if v == "none" else v.split()
+    except OSError:
+        pass
+    return None
+
+
+def write_file_sync(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text); f.flush(); os.fsync(f.fileno())
+    dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+    try: os.fsync(dfd)
+    finally: os.close(dfd)
+
+
+def factory_mask():
+    """Factory core mask: recorded file if present, else the live mask if it is not already 0xFF."""
+    try:
+        return int(open(FACTORY).read().strip(), 16) & 0xFF
+    except (OSError, ValueError):
+        pass
+    m = read_mask()
+    return m if m != 0xFF else None
+
+
+def extra_cores():
+    """Cores fused off at the factory = cleared bits of the factory mask. [] if unknown/invalid."""
+    f = factory_mask()
+    if f is None or not f & 1:          # core 0 must exist: it is the boot CPU
+        return []
+    return [c for c in range(8) if not f >> c & 1]
+
+
+def active(unit):
+    return subprocess.call(["systemctl", "is-active", "--quiet", unit]) == 0
+
+
+def result(core):
+    p = "%s/core%d.result" % (TESTDIR, core)
+    return open(p).read().strip() if os.path.exists(p) else None
+
+
+def mce_count():
+    out = subprocess.run(["dmesg"], capture_output=True, text=True).stdout
+    return len(re.findall(r"hardware error|machine check|mce:", out, re.I))
+
+
+# ---------------------------------------------------------------- boot service
+
+def cmd_detect(record=False):
+    f = factory_mask()
+    if f is None:
+        say("bad", "The core mask already reads 0xFF, so the factory layout can't be read.")
+        say("info", "Fix: power off at the PSU for 60 s, boot, and try again.")
+        return 1
+    if not f & 1:
+        say("bad", "Factory mask 0x%02X has core 0 disabled. This board can't use this method." % f); return 1
+    ex = extra_cores()
+    if not ex:
+        say("bad", "Factory mask 0x%02X has no disabled cores. Nothing to unlock." % f); return 1
+    if record and not os.path.exists(FACTORY):
+        write_file_sync(FACTORY, "0x%02X\n" % f)
+    say("ok", "Board layout read: factory mask 0x%02X, fused-off cores: %s" % (f, ", ".join(map(str, ex))))
+    return 0
+
+
+def core_line(c):
+    r = result(c)
+    if r == "good": word, col, desc = "GOOD", G, "passed the stress test, safe to use"
+    elif r == "bad": word, col, desc = "BAD", RD, "failed or hung, kept switched off"
+    elif os.path.exists("%s/core%d.testing" % (TESTDIR, c)):
+        word, col, desc = "FROZE", Y_, "froze the machine last time (will be marked BAD)"
+    else: word, col, desc = "NOT TESTED", DM, "not tested yet"
+    return "    %s  %s%s%s  %s" % (("core %d  (cpu%d + cpu%d)" % (c, 2 * c, 2 * c + 1)).ljust(25), col, word.ljust(10), RS, desc)
+
+
+def next_step(m, f, ex, pk):
+    """(kind, text) telling the user exactly what to do now."""
+    if f is None or not ex:
+        return "warn", "Install first:  sudo ./install.sh"
+    if os.path.exists(STATE + "/no-good-extra-core"):
+        return "info", "Both extra CPU cores are defective. Nothing more to do: running on the 6 stock CPU cores."
+    untested = [c for c in ex if not result(c)]
+    if untested:
+        if m != 0xFF:
+            return "run", "Reboot. The boot unit unlocks the CPU cores and reboots once by itself. Then run:  sudo bc250-7c autotest"
+        frozen = [c for c in untested if os.path.exists("%s/core%d.testing" % (TESTDIR, c))]
+        extra = ("  (core %s froze the machine, so it is marked BAD first)" % ", ".join(map(str, frozen))) if frozen else ""
+        return "run", "Test the extra CPU cores:  sudo bc250-7c autotest" + extra
+    bad = sorted(a for c in ex if result(c) != "good" for a in (2 * c, 2 * c + 1))
+    if pk is None or sorted(map(int, pk)) != bad:
+        return "run", "Apply the results:  sudo bc250-7c finalize   (then reboot)"
+    if m != 0xFF:
+        return "run", "Reboot to switch the good core(s) on (the boot unit unlocks automatically)."
+    return "ok", "All set. Your extra CPU core(s) are active; nothing more to do."
+
+
+def cmd_status():
+    need_root()
+    m = read_mask(); f = factory_mask(); ex = extra_cores(); pk = parked()
+    online = open("/sys/devices/system/cpu/online").read().strip()
+    box("BC-250 7C  -  STATUS", "test and enable the extra CPU cores on the BC-250")
+    print()
+    if ex:
+        r1, r2 = board(None, ex)
+        print("   " + r1); print("   " + r2); print()
+    kv("Core mask now", "0x%02X  %s" % (m, "(all 8 CPU cores unlocked)" if m == 0xFF else "(stock: extra CPU cores locked)"))
+    kv("Factory mask", ("0x%02X" % f) if f is not None else "unknown")
+    kv("CPUs online", "%s  (%d threads)" % (online, threads(online)))
+    if pk is None:
+        kv("CPU cores kept switched off", "not configured yet")
+    else:
+        names = sorted(set(int(a) // 2 for a in pk))
+        kv("CPU cores kept switched off", ", ".join("core %d (cpu%d, cpu%d)" % (c, 2 * c, 2 * c + 1) for c in names) or "none")
+    kv("Kernel safety option", ("on  (maxcpus=1)" if "maxcpus=1" in cmdline() else RD + "OFF: maxcpus=1 missing, unlock will refuse" + RS))
+    kv("Unlock attempt pending", ("YES: last attempt unfinished, no auto-retry" if os.path.exists(MARK) else "no"))
+    if ex:
+        print("\n  Extra CPU cores:")
+        for c in ex:
+            print(core_line(c))
+    k, t = next_step(m, f, ex, pk)
+    print(); say(k, BD + "Next step:" + RS + " " + t); print()
+    return 0
+
+
+def cmd_run():
+    if "bc250.7c=off" in cmdline() or os.path.exists("/etc/bc250-7c.disable"):
+        log("disabled by kill switch"); return 0
+    m = read_mask()
+    if m == 0xFF:
+        log("mask already 0xFF; nothing to do"); return 0
+    f = factory_mask()
+    if f is None or m != f or not extra_cores():
+        log("mask 0x%02X is not the recorded factory mask (%s); not touching it" % (m, f if f is None else "0x%02X" % f)); return 0
+    if os.path.exists(MARK):
+        log("previous attempt did not complete (marker %s); NOT retrying. Remove it to retry." % MARK); return 0
+    if os.path.exists(STATE + "/no-good-extra-core"):
+        log("both extra cores failed testing; staying on 6 cores"); return 0
+    if "maxcpus=1" not in cmdline():
+        log("REFUSING: kernel not booted with maxcpus=1"); return 1
+    if parked() is None:
+        log("REFUSING: PARKED_APICS not set in %s (run the installer / finalize)" % CONF); return 1
+    if hashlib.sha256(open(UPSTREAM, "rb").read()).hexdigest() != UPSTREAM_SHA256:
+        log("REFUSING: upstream unlock script hash mismatch"); return 1
+    for u in ("cyan-skillfish-governor-smu.service", "bc250-smu-oc.service"):
+        if active(u):
+            log("REFUSING: %s is active (shares the SMU mailbox)" % u); return 1
+    write_file_sync(MARK, "attempt\n")
+    log("mask 0x77 -> writing 0xFF")
+    cmd = ["/usr/bin/python3", "-I", UPSTREAM] + ([] if f == 0x77 else ["-f"])   # -f: upstream only knows 0x77
+    r = subprocess.run(cmd)
+    after = read_mask()
+    if r.returncode != 0 or after != 0xFF:
+        log("write failed (rc=%d, mask=0x%02X); no reboot, clearing marker" % (r.returncode, after))
+        try: os.unlink(MARK)
+        except OSError: pass
+        return 1
+    os.sync()
+    log("mask is 0xFF; warm-rebooting to apply")
+    subprocess.call(["systemctl", "--no-block", "reboot"])
+    return 0
+
+
+def cmd_confirm():
+    if read_mask() == 0xFF and os.path.exists(MARK):
+        os.unlink(MARK)
+        log("0xFF boot completed; attempt marker cleared")
+    return 0
+
+
+# ---------------------------------------------------------------- testing
+
+def apicid_of(cpu):
+    p = None
+    for line in open("/proc/cpuinfo"):
+        if line.startswith("processor"):
+            p = int(line.split(":")[1])
+        elif line.startswith("apicid") and p == cpu:
+            return int(line.split(":")[1])
+    return None
+
+
+def set_online(cpu, v):
+    with open("/sys/devices/system/cpu/cpu%d/online" % cpu, "w") as f:
+        f.write("1" if v else "0")
+
+
+# ---------------------------------------------------------------- live status display
+
+def cpu_ticks(cpu):
+    for line in open("/proc/stat"):
+        if line.startswith("cpu%d " % cpu):
+            f = list(map(int, line.split()[1:]))
+            return sum(f), f[3] + f[4]                 # total, idle+iowait
+    return 0, 0
+
+
+def busy_pct(cpu, prev):
+    t, i = cpu_ticks(cpu)
+    pt, pi = prev
+    return (100 * (1 - (i - pi) / (t - pt)) if t > pt else 0.0), (t, i)
+
+
+def temp_c():
+    try:
+        for d in os.listdir("/sys/class/hwmon"):
+            base = "/sys/class/hwmon/" + d
+            if open(base + "/name").read().strip() == "k10temp":
+                return int(open(base + "/temp1_input").read()) / 1000.0
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def board(current, extras):
+    cells = []
+    for c in range(8):
+        if c in extras:
+            r = result(c)
+            if c == current:   cells.append(Y_ + "[ %d:>>]" % c + RS)
+            elif r == "good":  cells.append(G + "[ %d:OK]" % c + RS)
+            elif r == "bad":   cells.append(RD + "[ %d:XX]" % c + RS)
+            elif os.path.exists("%s/core%d.testing" % (TESTDIR, c)): cells.append(RD + "[ %d:!!]" % c + RS)
+            else:              cells.append(DM + "[ %d:..]" % c + RS)
+        else:
+            cells.append("[core%d]" % c)
+    return "".join(cells[:4]) + "  CCX0", "".join(cells[4:]) + "  CCX1"
+
+
+def render(core, a, b, el, secs, ua, ub, temp, errs, extras, peak=None):
+    w = 34
+    n = int(w * min(el, secs) / secs)
+    bar = "#" * n + "-" * (w - n)
+    def mm(x): return "%02d:%02d" % (x // 60, x % 60)
+    def spark(u): return "|" * int(u / 10) + "." * (10 - int(u / 10))
+    r1, r2 = board(core, extras)
+    lines = [
+        "  +" + "-" * 56 + "+",
+        "  | " + ("BC-250 7C  CORE TEST   core %d  (cpu%d + cpu%d)" % (core, a, b)).ljust(55) + "|",
+        "  +" + "-" * 56 + "+",
+        "   " + r1, "   " + r2, "",
+        WH + "   [%s] %3d%%   %s / %s" % (bar, 100 * min(el, secs) // secs, mm(el), mm(secs)) + RS,
+        "   cpu%-2d [%s] %3d%%    cpu%-2d [%s] %3d%%" % (a, spark(ua), ua, b, spark(ub), ub),
+        "   temp %s%s   hw errors %s%d%s" % ("%.0fC" % temp if temp is not None else " n/a", ("  (peak %.0fC)" % peak) if peak else "", (RD if errs else G), errs, RS),
+        "   %sA hang during this test = defective core. PSU off 60 s, boot, rerun.%s" % (DM, RS),
+    ]
+    return lines
+
+
+def run_stress_with_display(core, a, b, secs, extras, before):
+    proc = subprocess.Popen(["stress-ng", "--cpu", "2", "--taskset", "%d,%d" % (a, b), "--cpu-method", "all",
+                             "--verify", "-t", "%ds" % secs, "--metrics-brief"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pa, pb = cpu_ticks(a), cpu_ticks(b)
+    t0 = time.monotonic(); last_err = 0; errs = 0; drawn = 0; ua = ub = 0.0; peak = 0.0
+    while proc.poll() is None:
+        time.sleep(1)
+        el = int(time.monotonic() - t0)
+        if proc.poll() is None:                      # keep the last load reading once stress-ng has exited
+            ua, pa = busy_pct(a, pa); ub, pb = busy_pct(b, pb)
+        if el - last_err >= 5:
+            errs = mce_count() - before; last_err = el
+        if TTY:
+            tc = temp_c(); peak = max(peak, tc or 0)
+            lines = render(core, a, b, el, secs, ua, ub, tc, errs, extras, peak)
+            if drawn: sys.stdout.write("\033[%dA" % drawn)
+            sys.stdout.write("".join(l + "\033[K\n" for l in lines)); sys.stdout.flush(); drawn = len(lines)
+        elif el % 10 == 0:
+            log("core %d: %3d%%  %ds/%ds  temp %s  hw errors %d" % (core, 100 * min(el, secs) // secs, el, secs,
+                "%.0fC" % temp_c() if temp_c() is not None else "n/a", errs))
+    return proc.returncode
+
+
+def test_one(core, secs, idx, total):
+    a, b = 2 * core, 2 * core + 1
+    ps = parked() or []
+    if str(a) not in ps or str(b) not in ps:
+        say("bad", "CPU core %d must be parked during testing (parked now: %s). Re-run the installer." % (core, ps)); return False
+    for u in ("scx_loader.service", "scx.service"):      # sched_ext reacts badly to hotplug
+        if active(u):
+            say("info", "Pausing %s during the test (it is restarted on reboot)" % u); subprocess.call(["systemctl", "stop", u])
+    before = mce_count()
+    write_file_sync("%s/core%d.testing" % (TESTDIR, core), "testing\n")
+    os.sync(); time.sleep(2)
+    print()
+    say("run", BD + "Test %d of %d: core %d" % (idx, total, core) + RS + "  (cpu%d + cpu%d)" % (a, b))
+    say("info", "Switching the CPU core on now. %sIf the machine freezes, that IS the result:%s the core is bad." % (BD, RS))
+    say("info", "Then: power off at the PSU for 60 s, boot, run  sudo bc250-7c autotest  again.")
+    time.sleep(2)
+    for c in (a, b):
+        set_online(c, True)
+        if apicid_of(c) != c:
+            say("bad", "cpu%d reports APIC %s, expected %d: this board is mapped differently. Test aborted." % (c, apicid_of(c), c))
+            set_online(c, False); return None
+    print()
+    rc = run_stress_with_display(core, a, b, secs, extra_cores(), before)
+    # Record how far we got BEFORE the risky offline step: if the box hangs here, the next run
+    # reports "hung while switching the core off after a clean stress run".
+    write_file_sync("%s/core%d.stage" % (TESTDIR, core), "stress-done rc=%d\n" % rc)
+    subprocess.call(["journalctl", "--sync"])
+    say("info", "Stress run finished (exit code %d). Switching the core off again..." % rc)
+    for c in (b, a):
+        set_online(c, False)
+    new = mce_count() - before
+    ok = rc == 0 and new == 0
+    write_file_sync("%s/core%d.result" % (TESTDIR, core), "good\n" if ok else "bad\n")
+    os.unlink("%s/core%d.testing" % (TESTDIR, core))
+    try: os.unlink("%s/core%d.stage" % (TESTDIR, core))
+    except OSError: pass
+    if ok:
+        say("ok", "Core %d PASSED: %ds of verified load, 0 hardware errors." % (core, secs))
+    else:
+        say("bad", "Core %d FAILED: stress exit code %d, %d hardware error(s). It will stay switched off." % (core, rc, new))
+    return ok
+
+
+def cmd_autotest(secs):
+    need_root()
+    os.makedirs(TESTDIR, exist_ok=True)
+    ex = extra_cores()
+    box("BC-250 7C  -  CORE TEST", "tests each fused-off CPU core, one at a time")
+    if not ex:
+        say("bad", "Can't read this board's layout yet. Run the installer first, or see: sudo bc250-7c detect"); return 1
+    for c in ex:                                # a leftover .testing marker means the box hung on that core
+        t = "%s/core%d.testing" % (TESTDIR, c)
+        if os.path.exists(t) and not result(c):
+            sp = "%s/core%d.stage" % (TESTDIR, c)
+            when = "while switching it off after a clean stress run" if os.path.exists(sp) else "while it was being tested"
+            say("bad", "Core %d froze the machine last time (%s). Marked BAD." % (c, when))
+            write_file_sync("%s/core%d.result" % (TESTDIR, c), "bad\n"); os.unlink(t)
+            try: os.unlink(sp)
+            except OSError: pass
+    todo = [c for c in ex if not result(c)]
+    if todo and subprocess.call(["pgrep", "-x", "steam"], stdout=subprocess.DEVNULL) == 0:
+        say("warn", "Steam is running. Close games and Steam first: they load other cores and muddy the result.")
+    if not todo:
+        say("ok", "Every extra CPU core has been tested already."); return cmd_status()
+    m = read_mask()
+    if m != 0xFF:
+        say("warn", "The extra CPU cores aren't unlocked yet (core mask 0x%02X)." % m)
+        say("run", "Reboot now. The boot unit unlocks them and reboots once by itself; then run this again.")
+        say("info", "If nothing happens after a reboot, check:  systemctl status bc250-7c-unlock"); return 1
+    pk = parked()
+    if "maxcpus=1" not in cmdline() or pk is None or any(str(2 * c + k) not in pk for c in todo for k in (0, 1)):
+        say("bad", "Not in test mode (needs maxcpus=1 and the cores to test parked). Run:  sudo bc250-7c retest   then reboot."); return 1
+    say("info", "%d CPU core(s) to test, %d seconds each. Keep this window open." % (len(todo), secs))
+    for i, c in enumerate(todo, 1):
+        if test_one(c, secs, i, len(todo)) is None: return 1
+    print(); say("ok", "Testing finished. Next:  sudo bc250-7c finalize"); return cmd_status()
+
+
+def ask_reboot():
+    """Offer a reboot (Enter = yes). Only when run interactively, never from scripts/services."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        say("run", BD + "Reboot when ready:  sudo reboot" + RS); return
+    try:
+        a = input("  %s Reboot now? [Y/n] " % (TAGS["run"] + RS)).strip().lower()
+    except EOFError:
+        a = "n"
+    if a in ("", "y", "yes"):
+        say("info", "Syncing disks and rebooting..."); os.sync(); subprocess.call(["systemctl", "reboot"])
+    else:
+        say("info", "OK. Reboot when you are ready:  sudo reboot")
+
+
+def cmd_retest(arg):
+    """Forget test results and go back to test mode (all extra cores parked). Optional core number."""
+    need_root()
+    ex = extra_cores()
+    if not ex:
+        say("bad", "Can't read this board's layout. Run the installer first."); return 1
+    if arg is not None and (not arg.isdigit() or int(arg) not in ex):
+        say("bad", "'%s' is not one of this board's extra cores (%s)." % (arg, ", ".join(map(str, ex)))); return 1
+    cores = [int(arg)] if arg else ex
+    for c in cores:
+        for suffix in ("result", "testing", "stage"):
+            try: os.unlink("%s/core%d.%s" % (TESTDIR, c, suffix))
+            except OSError: pass
+    try: os.unlink(STATE + "/no-good-extra-core")
+    except OSError: pass
+    park = sorted({str(2 * c + k) for c in ex for k in (0, 1)} if arg is None else
+                  {str(2 * c + k) for c in ex for k in (0, 1) if c in cores or result(c) != "good"}, key=int)
+    write_file_sync(CONF, 'PARKED_APICS="%s"\n' % " ".join(park))
+    print()
+    say("ok", "Results cleared for core(s): %s. Test mode is on." % ", ".join(map(str, cores)))
+    say("warn", "A defective core can freeze the machine: have the PSU switch ready.")
+    say("info", "After the reboot, run:  sudo bc250-7c autotest")
+    ask_reboot()
+    return 0
+
+
+def cmd_finalize():
+    need_root()
+    ex = extra_cores()
+    if not ex:
+        say("bad", "Can't read this board's layout. Run the installer first."); return 1
+    res = {c: result(c) for c in ex}
+    box("BC-250 7C  -  FINALIZE", "apply the test results")
+    left = [c for c, v in res.items() if v is None]
+    if left:
+        say("bad", "Core(s) %s not tested yet. Run first:  sudo bc250-7c autotest" % ", ".join(map(str, left))); return 1
+    print()
+    for c in ex:
+        print(core_line(c))
+    bad = [c for c, v in res.items() if v != "good"]
+    apics = sorted(a for c in bad for a in (2 * c, 2 * c + 1))
+    good = [c for c in ex if c not in bad]
+    conf = 'PARKED_APICS="%s"\n' % (" ".join(map(str, apics)) if apics else "none")
+    write_file_sync(CONF, conf)
+    print()
+    if not good:
+        write_file_sync(STATE + "/no-good-extra-core", "both extra cores failed\n")
+        say("warn", "Every extra CPU core is defective, so there is nothing to gain on this board.")
+        say("info", "Your board stays on its 6 stock cores; the boot unit now does nothing."); return 0
+    try: os.unlink(STATE + "/no-good-extra-core")
+    except OSError: pass
+    say("ok", "Saved. Good CPU core(s) will be used: %s. Kept switched off: %s." % (
+        ", ".join(map(str, good)), ", ".join(map(str, bad)) or "none"))
+    say("run", BD + "Last step: reboot to switch the good CPU core(s) on." + RS)
+    say("info", "A cold boot shows two boots in a row; that is the normal unlock and takes about 30 s more.")
+    ask_reboot()
+    return 0
+
+
+if __name__ == "__main__":
+    c = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if c in ("-h", "--help", "help"):
+        print("usage: bc250-7c [status | detect | autotest [SECONDS] | finalize | retest [CORE]]\n  status     dashboard: what is on, what is tested, what to do next\n  autotest   test the fused-off CPU cores one at a time (default 600 s each)\n  finalize   apply the test results, then reboot\n  retest     forget results and test again (all cores, or: retest 3)")
+        sys.exit(0)
+    if c == "autotest":
+        sys.exit(cmd_autotest(int(sys.argv[2]) if len(sys.argv) > 2 else 600))
+    if c == "retest":
+        sys.exit(cmd_retest(sys.argv[2] if len(sys.argv) > 2 else None))
+    if c == "extras":                      # machine-readable, for install.sh
+        e = extra_cores(); print(" ".join(map(str, e))); sys.exit(0 if e else 1)
+    if c in ("detect", "record"):
+        need_root()
+    sys.exit({"status": cmd_status, "detect": cmd_detect, "record": lambda: cmd_detect(True), "run": cmd_run,
+              "confirm": cmd_confirm, "finalize": cmd_finalize}.get(c, cmd_status)())
