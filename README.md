@@ -37,10 +37,10 @@ shows a blank screen, and you are left to work out which core is the problem.
 **This tool does the careful part for you:**
 
 1. It **tests each of the 2 extra cores on its own**, with a real stress test.
-2. It **keeps only the cores that pass** and leaves a bad one switched off.
+2. It **keeps only the cores that pass** and leaves a bad one switched off. **YES, you can enable just one core.**
 3. It **re-applies the unlock automatically on every cold boot**, because the unlock does not survive a full power-off.
 
-Result on the author's board: **7 working cores / 14 threads** instead of 6 / 12.
+Result on my board: **7 working cores / 14 threads** instead of 6 / 12.
 It ran a 7-minute full-load stress test with 0 errors, and long gaming sessions at about 75 °C.
 
 > [!WARNING]
