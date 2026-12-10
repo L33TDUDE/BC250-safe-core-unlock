@@ -41,7 +41,9 @@ MASK_REG = 0x5A870
 CONF = "/etc/bc250-cpu-online.conf"
 FACTORY = STATE + "/factory-mask"    # core mask as shipped (the register reads 0xFF after an unlock)
 SCOPE = STATE + "/test-all"          # present = "autotest --all": the factory-enabled cores 1-7 are tested too
-VERSION = "1.2.1"
+VERSION = "1.3"
+CORE0_OPTIN = "/etc/bc250-7c.allow-core0"   # opt-in for boards with core 0 fused off (it becomes the boot core)
+NO_UNLOCK = STATE + "/no-good-extra-core"   # testing showed the unlock can't help: the boot unit does nothing
 MAX_TRIES = 3                        # unlock attempts per cold boot cycle before giving up
 
 
@@ -488,10 +490,24 @@ def factory_mask():
     return m if m != 0xFF else None
 
 
-def extra_cores():
-    """Cores fused off at the factory = cleared bits of the factory mask. [] if unknown/invalid."""
+def allow_core0():
+    return os.path.exists(CORE0_OPTIN) or "--allow-core0" in sys.argv
+
+
+def core0_board():
+    """Core 0 fused off at the factory. After the unlock the firmware always boots on core 0, so on these boards
+    the fused-off core 0 becomes the boot core: it can't be parked, only tested, and it is all-or-nothing."""
     f = factory_mask()
-    if f is None or not f & 1:          # core 0 must exist: it is the boot CPU
+    return f is not None and not f & 1
+
+
+def extra_cores():
+    """Cores fused off at the factory = cleared bits of the factory mask. [] if unknown/invalid.
+    A fused-off core 0 counts only after the opt-in (install.sh --allow-core0)."""
+    f = factory_mask()
+    if f is None or f == 0:
+        return []
+    if not f & 1 and not allow_core0():
         return []
     return [c for c in range(8) if not f >> c & 1]
 
@@ -499,7 +515,7 @@ def extra_cores():
 def stock_cores():
     """Cores the factory left enabled, except core 0 (the boot CPU can't be parked or tested)."""
     f = factory_mask()
-    if f is None or not f & 1:
+    if f is None or not extra_cores():
         return []
     return [c for c in range(1, 8) if f >> c & 1]
 
@@ -517,7 +533,9 @@ def tested_cores():
 
 
 def apics(cores):
-    return sorted(a for c in cores for a in (2 * c, 2 * c + 1))
+    """Threads (APIC ids) to park for these cores. Never APIC 0: that is the boot CPU and can't be switched off,
+    so for core 0 only its second thread (cpu1) is parked."""
+    return sorted(a for c in cores for a in (2 * c, 2 * c + 1) if a != 0)
 
 
 def covered(cores, pk):
@@ -590,14 +608,20 @@ def cmd_detect(record=False):
         say("bad", "The core mask already reads 0xFF, so the factory layout can't be read.")
         say("info", "Fix: power off at the PSU for 60 s, boot, and try again.")
         return 1
-    if not f & 1:
-        say("bad", "Factory mask 0x%02X has core 0 disabled. This board can't use this method." % f); return 1
+    if not f & 1 and not allow_core0():
+        say("bad", "Factory mask 0x%02X has core 0 fused off. After the unlock the firmware boots on core 0, so it would" % f)
+        say("info", "run your whole system before it can be tested, and it can't be switched off. That is opt-in:")
+        say("info", "    sudo ./install.sh --allow-core0     (read the README section 'Boards with core 0 fused off' first)")
+        return 1
     ex = extra_cores()
     if not ex:
         say("bad", "Factory mask 0x%02X has no disabled cores. Nothing to unlock." % f); return 1
     if record and not os.path.exists(FACTORY):
         write_file_sync(FACTORY, "0x%02X\n" % f)
     say("ok", "Board layout read: factory mask 0x%02X, fused-off cores: %s" % (f, ", ".join(map(str, ex))))
+    if 0 in ex:
+        say("warn", "Core 0 is fused off: after the unlock it becomes the boot core. It is tested first; if it fails,")
+        say("warn", "the unlock is switched off for good (core 0 can't be parked) and the board stays on its stock cores.")
     return 0
 
 
@@ -608,7 +632,9 @@ def core_line(c):
     elif os.path.exists("%s/core%d.testing" % (TESTDIR, c)):
         word, col, desc = "FROZE", Y_, "froze the machine last time (will be marked BAD)"
     else: word, col, desc = "NOT TESTED", DM, "not tested yet"
-    if all_scope():
+    if c == 0:
+        desc += "  [boot core after the unlock: can't be switched off]"
+    elif all_scope():
         desc += "  [%s]" % ("fused-off at factory" if c in extra_cores() else "stock core")
     return "    %s  %s%s%s  %s" % (("core %d  (cpu%d + cpu%d)" % (c, 2 * c, 2 * c + 1)).ljust(25), col, word.ljust(10), RS, desc)
 
@@ -623,9 +649,14 @@ def next_step(m, f, ex, pk):
                         "unlock can't work here: running on the stock cores. Nothing to fix on your side.")
     if at and m != 0xFF and (at[1] == "booted-ff" or at[0] >= MAX_TRIES):
         return "warn", "The unlock stopped after a hang. Check  journalctl -b -1  if you like, then:  sudo bc250-7c reset"
-    if os.path.exists(STATE + "/no-good-extra-core"):
+    if os.path.exists(NO_UNLOCK):
+        if result(0) == "bad":
+            return "info", ("Core 0 is defective. It would be the boot core after the unlock and can't be switched off, "
+                            "so the unlock is off for good. Nothing more to do: running on the stock CPU cores.")
         return "info", "Both extra CPU cores are defective. Nothing more to do: running on the 6 stock CPU cores."
     tc = tested_cores()
+    if 0 in ex and result(0) == "bad":
+        return "run", "Core 0 failed its test, so the unlock can't be used on this board. Switch it off:  sudo bc250-7c finalize"
     untested = [c for c in tc if not result(c)]
     if untested:
         if all_scope() and not covered(untested, pk):
@@ -722,8 +753,11 @@ def cmd_run():
             log("the unlock reboot hung %d times in a row: giving up. To try again:  sudo bc250-7c reset" % at[0]); return 0
         tries = at[0] + 1
         log("last attempt hung during the reboot, before the unlocked boot started; retrying (attempt %d of %d)" % (tries, MAX_TRIES))
-    if os.path.exists(STATE + "/no-good-extra-core"):
-        log("both extra cores failed testing; staying on 6 cores"); return 0
+    if os.path.exists(NO_UNLOCK):
+        log("testing showed the unlock can't help on this board; staying on the stock cores"); return 0
+    if 0 in extra_cores() and (result(0) == "bad" or os.path.exists(TESTDIR + "/core0.testing")):
+        log("core 0 (the boot core after the unlock) failed or froze its test: NOT unlocking. Staying on the stock "
+            "cores. Run  sudo bc250-7c status  for details."); return 0
     if "maxcpus=1" not in cmdline():
         log("REFUSING: kernel not booted with maxcpus=1. " + boot_diag()[1]); return 1
     if parked() is None:
@@ -886,7 +920,7 @@ def run_stress_with_display(core, a, b, secs, extras, before):
 def test_one(core, secs, idx, total):
     a, b = 2 * core, 2 * core + 1
     ps = parked() or []
-    if str(a) not in ps or str(b) not in ps:
+    if not covered([core], ps):
         say("bad", "CPU core %d must be parked during testing (parked now: %s). Run:  sudo bc250-7c autotest --all   or   retest" % (core, ps)); return False
     for u in ("scx_loader.service", "scx.service"):      # sched_ext reacts badly to hotplug
         if active(u):
@@ -896,11 +930,13 @@ def test_one(core, secs, idx, total):
     os.sync(); time.sleep(2)
     print()
     say("run", BD + "Test %d of %d: core %d" % (idx, total, core) + RS + "  (cpu%d + cpu%d)" % (a, b))
+    if core == 0:
+        say("info", "Core 0 is the boot core: it is already running. Its second thread is switched on now and both are loaded.")
     say("info", "Switching the CPU core on now. %sIf the machine freezes, that IS the result:%s the core is bad." % (BD, RS))
     say("info", "Then: power off at the PSU for 60 s, boot, run  sudo bc250-7c autotest  again.")
     time.sleep(2)
     for c in (a, b):
-        set_online(c, True)
+        if c != 0: set_online(c, True)                # cpu0 is always online
         if apicid_of(c) != c:
             say("bad", "cpu%d reports APIC %s, expected %d: this board is mapped differently. Test aborted." % (c, apicid_of(c), c))
             set_online(c, False); return None
@@ -912,7 +948,7 @@ def test_one(core, secs, idx, total):
     subprocess.call(["journalctl", "--sync"])
     say("info", "Stress run finished (exit code %d). Switching the core off again..." % rc)
     for c in (b, a):
-        set_online(c, False)
+        if c != 0: set_online(c, False)
     new = mce_count() - before
     ok = rc == 0 and new == 0
     write_file_sync("%s/core%d.result" % (TESTDIR, core), "good\n" if ok else "bad\n")
@@ -934,11 +970,12 @@ def cmd_autotest(secs, want_all=False):
     if not ex:
         say("bad", "Can't read this board's layout yet. Run the installer first, or see: sudo bc250-7c detect"); return 1
     if want_all and not all_scope():
-        if os.path.exists(STATE + "/no-good-extra-core"):
+        if os.path.exists(NO_UNLOCK):
             say("bad", "Both extra cores failed, so the unlock is switched off and stock cores can't be parked.")
             say("info", "Nothing to gain here. To try the extra cores again:  sudo bc250-7c retest"); return 1
         write_file_sync(SCOPE, "all\n")
-        say("info", "Also testing the factory-enabled cores: %s (core 0 is the boot CPU and is never tested)." % ", ".join(map(str, stock_cores())))
+        say("info", "Also testing the factory-enabled cores: %s%s." % (", ".join(map(str, stock_cores())),
+            "" if 0 in extra_cores() else " (core 0 is the boot CPU and is never tested)"))
     tc = tested_cores()
     for c in tc:                                # a leftover .testing marker means the box hung on that core
         t = "%s/core%d.testing" % (TESTDIR, c)
@@ -962,6 +999,9 @@ def cmd_autotest(secs, want_all=False):
             " 'nobody', so it must be readable by everyone." % stress_bin())
         say("info", "Fix the permissions, or install the distro's stress-ng package."); return 1
     pk = parked()
+    if 0 in ex and result(0) == "bad":
+        say("bad", "Core 0 failed its test, so the unlock is off for good on this board. Nothing left to test.")
+        say("info", "Apply that:  sudo bc250-7c finalize"); return 1
     if all_scope() and not covered(todo, pk):
         # Stock cores are online after a normal boot. Park everything still to test (plus every core
         # already known bad) and reboot, so each test starts from a core that is switched off.
@@ -982,7 +1022,12 @@ def cmd_autotest(secs, want_all=False):
         say("bad", "Not in test mode (needs maxcpus=1 and the cores to test parked). Run:  sudo bc250-7c retest   then reboot."); return 1
     say("info", "%d CPU core(s) to test, %d seconds each. Keep this window open." % (len(todo), secs))
     for i, c in enumerate(todo, 1):
-        if test_one(c, secs, i, len(todo)) is None: return 1
+        r = test_one(c, secs, i, len(todo))
+        if r is None: return 1
+        if c == 0 and not r:
+            print(); say("bad", "Core 0 failed. It is the boot core after the unlock and can't be switched off,")
+            say("bad", "so the unlock can't be used on this board. Next:  sudo bc250-7c finalize   (switches it off)")
+            return 1
     print(); say("ok", "Testing finished. Next:  sudo bc250-7c finalize"); return cmd_status()
 
 
@@ -1018,7 +1063,7 @@ def cmd_retest(arg):
         for suffix in ("result", "testing", "stage"):
             try: os.unlink("%s/core%d.%s" % (TESTDIR, c, suffix))
             except OSError: pass
-    try: os.unlink(STATE + "/no-good-extra-core")
+    try: os.unlink(NO_UNLOCK)
     except OSError: pass
     park = apics(tc if whole else [c for c in tc if c in cores or result(c) != "good"])
     write_file_sync(CONF, 'PARKED_APICS="%s"\n' % " ".join(map(str, park)))
@@ -1039,6 +1084,8 @@ def cmd_finalize():
     res = {c: result(c) for c in tc}
     box("BC-250 7C  -  FINALIZE", "apply the test results")
     left = [c for c, v in res.items() if v is None]
+    if 0 in ex and res.get(0) == "bad":
+        left = []                                     # core 0 decides alone: nothing else matters
     if left:
         say("bad", "Core(s) %s not tested yet. Run first:  sudo bc250-7c autotest%s" % (", ".join(map(str, left)), " --all" if all_scope() else "")); return 1
     print()
@@ -1049,14 +1096,21 @@ def cmd_finalize():
     good = [c for c in ex if c not in bad]            # extra cores that passed
     write_file_sync(CONF, 'PARKED_APICS="%s"\n' % (" ".join(map(str, park)) if park else "none"))
     print()
+    if 0 in bad:
+        write_file_sync(NO_UNLOCK, "core 0 (the boot core after the unlock) failed\n")
+        say("warn", "Core 0 is defective. After the unlock it would be the boot core, and the boot core can't be")
+        say("warn", "switched off, so the unlock is now off for good on this board.")
+        say("info", "Your board stays on its stock cores; the boot unit now does nothing. Power off at the PSU for 60 s")
+        say("info", "if the cores are unlocked right now, to get back to the factory mask.")
+        return 0
     if not good:
-        write_file_sync(STATE + "/no-good-extra-core", "both extra cores failed\n")
+        write_file_sync(NO_UNLOCK, "both extra cores failed\n")
         say("warn", "Every extra CPU core is defective, so there is nothing to gain on this board.")
         say("info", "Your board stays on its 6 stock cores; the boot unit now does nothing.")
         if [c for c in bad if c not in ex]:
             say("warn", "Stock core(s) %s failed too, but parking only works after the unlock, so they stay on." % ", ".join(str(c) for c in bad if c not in ex))
         return 0
-    try: os.unlink(STATE + "/no-good-extra-core")
+    try: os.unlink(NO_UNLOCK)
     except OSError: pass
     say("ok", "Saved. Extra CPU core(s) in use: %s. Kept switched off: %s." % (
         ", ".join(map(str, good)), ", ".join(map(str, bad)) or "none"))
@@ -1109,6 +1163,10 @@ if __name__ == "__main__":
         print(STATE); sys.exit(0)
     if c == "stressbin":                   # path of stress-ng, or how to install it (exit 1)
         p = stress_bin(); print(p or stress_hint()); sys.exit(0 if p else 1)
+    if c == "parkall":                     # for install.sh: threads to park in test mode (never APIC 0)
+        print(" ".join(map(str, apics(extra_cores())))); sys.exit(0)
+    if c == "core0":                       # for install.sh: exit 0 if core 0 is fused off on this board
+        sys.exit(0 if core0_board() else 1)
     if c == "extras":                      # machine-readable, for install.sh
         e = extra_cores(); print(" ".join(map(str, e))); sys.exit(0 if e else 1)
     if c in ("detect", "record"):

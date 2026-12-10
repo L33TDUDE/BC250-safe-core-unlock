@@ -43,7 +43,7 @@ rmdir /etc/systemd/system/bc250-cpu-online.service.d /etc/systemd/system/bc250-7
 systemctl daemon-reload
 ok "boot services removed"
 rm -rf /usr/local/lib/bc250-7c /var/lib/bc250-7c "$STATE"
-rm -f /usr/local/sbin/bc250-7c /usr/local/sbin/bc250-cpu-online /etc/bc250-7c.disable
+rm -f /usr/local/sbin/bc250-7c /usr/local/sbin/bc250-cpu-online /etc/bc250-7c.disable /etc/bc250-7c.allow-core0
 ok "helper, state and test results removed"
 # restore the config we backed up at install time, if any
 if [ -f /etc/bc250-cpu-online.conf.bak.bc250-7c ]; then

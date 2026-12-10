@@ -1,11 +1,12 @@
 #!/bin/bash
-# bc250-7c installer. Usage: sudo ./install.sh [--check] [--test-seconds N]
-#   --check   preflight only, change nothing
+# bc250-7c installer. Usage: sudo ./install.sh [--check] [--test-seconds N] [--allow-core0]
+#   --check         preflight only, change nothing
+#   --allow-core0   opt in on boards with core 0 fused off (it becomes the boot core: see README)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-CHECK=0; SECS=600
+CHECK=0; SECS=600; C0=
 while [ $# -gt 0 ]; do
-  case $1 in --check) CHECK=1;; --test-seconds) shift; SECS=${1:?};; *) echo "unknown arg $1"; exit 2;; esac; shift
+  case $1 in --check) CHECK=1;; --allow-core0) C0=--allow-core0;; --test-seconds) shift; SECS=${1:?};; *) echo "unknown arg $1"; exit 2;; esac; shift
 done
 UP_UNLOCK_URL=https://raw.githubusercontent.com/rw-r-r-0644/bc250-core-unlock/569785a36bd19008f8d83eb91c0b3ee80596c430/bc250-unlock-cores.py
 UP_UNLOCK_SHA=b52bdcc14012c9dd222ebc71b4df11c3e976824a129f01f026bcc38c5482ccc5
@@ -13,6 +14,7 @@ UP_ONLINE_URL=https://raw.githubusercontent.com/evilpotato/bc250-partial-core-un
 UP_ONLINE_SHA=df8ec6d28d85384feb07037abdb5d69bb49439a7fe4fe40d5ec567199a191222
 LIB=/usr/local/lib/bc250-7c
 H="python3 -I $HERE/bin/bc250-7c"
+[ -f /etc/bc250-7c.allow-core0 ] && C0=--allow-core0     # re-install of an opted-in board
 
 if [ -t 1 ]; then C=$'\033[36m'; Y=$'\033[33m'; D=$'\033[2m'; R=$'\033[0m'; else C=; Y=; D=; R=; fi
 HELP="${D}Need help?
@@ -22,7 +24,7 @@ HELP="${D}Need help?
 # fused-off cores of THIS board (cleared bits of the factory mask); default 3 7 until detected
 EXTRAS="3 7"
 if [ "$(id -u)" = 0 ] && command -v python3 >/dev/null; then
-  d=$(python3 -I "$HERE/bin/bc250-7c" extras 2>/dev/null); [ -n "$d" ] && EXTRAS=$d
+  d=$(python3 -I "$HERE/bin/bc250-7c" extras --allow-core0 2>/dev/null); [ -n "$d" ] && EXTRAS=$d   # banner only
 fi
 row() { local o="" i; for i in "$@"; do case " $EXTRAS " in *" $i "*) o+="[ $i?  ]";; *) o+="[core$i]";; esac; done; printf '%s' "$o"; }
 banner() {
@@ -79,9 +81,9 @@ if BLNAME=$($H bootopt name 2>/dev/null); then BL=auto; ok "Bootloader: $BLNAME 
 else info "Bootloader not recognized (Limine, GRUB, rpm-ostree): you will need to add 'maxcpus=1' to the kernel options yourself."; fi
 MASK=unknown
 if [ "$(id -u)" = 0 ]; then
-  out=$($H detect 2>&1) || die "$(echo "$out" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//')"
+  out=$($H detect $C0 2>&1) || die "$(echo "$out" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//')"
   echo "$out"
-  EX=$($H extras 2>/dev/null); [ -n "$EX" ] && EXTRAS=$EX
+  EX=$($H extras $C0 2>/dev/null); [ -n "$EX" ] && EXTRAS=$EX
   MASK=$($H status 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | sed -n 's/^ *Core mask now *\(0x[0-9A-F]*\).*/\1/p')
 fi
 (( CHECK )) && { echo; ok "Preflight passed. Nothing was changed (--check)."; exit 0; }
@@ -102,6 +104,23 @@ TXT
 [ "$EXTRAS" = "3 7" ] || echo "  Note: your fused-off CPU cores ($EXTRAS) differ from the common 3 and 7; the upstream unlock script's own 0x77 check is bypassed (-f) once you agree."
 echo
 read -r -p '  Type "I understand" to continue: ' a; [ "$a" = "I understand" ] || die "Cancelled. Nothing was changed."
+if [ -n "$C0" ] && [ ! -f /etc/bc250-7c.allow-core0 ]; then
+  echo
+  echo "  ${Bd}Core 0 is fused off on this board${R}"
+  cat <<TXT
+  After the unlock the firmware always starts on core 0, so your fused-off core 0
+  becomes the boot core. Unlike the other cores it can't be switched off:
+
+    * If it is dead, the board hangs before Linux and comes back on stock by
+      itself (or after a PSU power-off). The tool sees that and stops.
+    * If it is flaky, it runs your whole system until its test catches it.
+      Worst case: a crash or a damaged file during those first boots.
+    * It is tested FIRST. If it fails, the unlock is switched off for good.
+    * Back up anything important before you continue.
+TXT
+  read -r -p '  Type "core 0" to accept this risk: ' a; [ "$a" = "core 0" ] || die "Cancelled. Nothing was changed."
+  echo "accepted $(date -Is)" > /etc/bc250-7c.allow-core0
+fi
 
 # ---------------------------------------------------------------- 2. kernel option
 step "Kernel safety option (maxcpus=1)"
@@ -130,7 +149,7 @@ chmod 0755 /usr/local/sbin/bc250-cpu-online; chmod 0644 "$LIB/bc250-unlock-cores
 step "Installing"
 install -m 0755 "$HERE/bin/bc250-7c" "$LIB/bc250-7c"; ln -sf "$LIB/bc250-7c" /usr/local/sbin/bc250-7c
 python3 -I "$LIB/bc250-7c" record >/dev/null || die "could not save the factory core mask"; ok "factory core mask saved"
-PK=""; for c in $EXTRAS; do PK="$PK $((2*c)) $((2*c+1))"; done; PK=${PK# }
+PK=$($H parkall $C0)          # every thread of the extra cores, except APIC 0 (the boot CPU)
 [ -f /etc/bc250-cpu-online.conf ] && cp -n /etc/bc250-cpu-online.conf /etc/bc250-cpu-online.conf.bak.bc250-7c
 TESTED=1; for c in $EXTRAS; do [ -f "$STATE/test/core$c.result" ] || TESTED=0; done
 if [ "$TESTED" = 1 ] && grep -q '^PARKED_APICS=' /etc/bc250-cpu-online.conf 2>/dev/null; then
@@ -150,6 +169,7 @@ if [ -d /etc/atomic-update.conf.d ]; then     # SteamOS: keep our /etc files acr
   cat > /etc/atomic-update.conf.d/bc250-7c.conf <<KEEP
 /etc/bc250-cpu-online.conf
 /etc/bc250-7c.disable
+/etc/bc250-7c.allow-core0
 /etc/systemd/system/bc250-7c-unlock.service
 /etc/systemd/system/bc250-cpu-online.service
 /etc/systemd/system/bc250-7c-unlock.service.d/**

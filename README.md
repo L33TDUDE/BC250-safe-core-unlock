@@ -221,12 +221,45 @@ sudo bc250-7c finalize           # switch off whatever failed, then reboot
 ```
 
 - Cores **don't have to come in pairs**. Any single core can be off; only both threads of a core go together.
-- **Core 0 can't be tested or switched off.** It is the boot CPU. If core 0 is the faulty one, this method can't help.
+- **A factory-enabled core 0 can't be tested or switched off.** It is the boot CPU. If it is faulty, this method can't help. (A *fused-off* core 0 is a different case: see below.)
 - While testing, the untested cores are switched off, so the machine feels slow until you finish.
 - A bad stock core can only be parked **after the unlock**. If both extra cores fail, the unlock stays off and a
   bad stock core keeps running, exactly as it does on any stock board.
 - Results you already have are kept, so cores 3 and 7 are not tested again.
 - A freeze during a test is handled the same way as for the extra cores: PSU off for 60 s, boot, rerun `autotest`.
+
+### Boards with core 0 fused off (v1.3, opt-in)
+
+Most boards read `0x77` (cores 3 and 7 fused off). Some read a mask with **bit 0 clear**, for example `0x7E` (cores 0
+and 7). The installer refuses these by default and says so:
+
+```
+Factory mask 0x7E has core 0 fused off. ...
+```
+
+Why it is different: after the unlock the firmware always starts on **core 0**. On these boards that is the fused-off,
+untested core, and it becomes the boot core. The boot core runs everything and **can't be switched off**, so it
+can't be parked while it waits for its test like the other extra cores.
+
+If you accept that, opt in:
+
+```bash
+sudo ./install.sh --allow-core0      # asks you to type "core 0" after the usual warning
+```
+
+What happens then:
+
+| Core 0 turns out to be | Result |
+|---|---|
+| **Dead** | the board hangs before Linux and comes back on stock (by itself or after a PSU power-off). The tool sees the firmware hang in the log and stops after one try (v1.2.1). |
+| **Good** | it passes its test, then the other extra core is tested as usual: 7 or 8 cores. |
+| **Flaky** | it runs your whole system until `autotest` catches it. **Worst case: a crash or a damaged file during those first boots.** Back up first. |
+
+- `autotest` tests **core 0 first**, together with its second thread (cpu1, which is parked until then).
+- If core 0 **fails or freezes** its test, the next boot does **not** unlock again, and `finalize` switches the unlock
+  off for good: all or nothing, because core 0 can't be parked. You are back on your stock cores.
+- Only core 0's second thread (cpu1) ever appears in `PARKED_APICS`; cpu0 is never parked.
+- Not yet tested on a real core-0 board. Reports welcome.
 
 ## Troubleshooting
 
@@ -399,7 +432,8 @@ reads `0xFF` after an unlock.
 ### Core numbering
 
 Under mask `0xFF` the physical core `N` has APIC IDs `2N` and `2N+1`, which are logical CPUs `2N` and `2N+1`
-(core 3 = cpu6 + cpu7, core 7 = cpu14 + cpu15). The tool **verifies the APIC ID of every CPU as it comes up**
+(core 3 = cpu6 + cpu7, core 7 = cpu14 + cpu15). The firmware always boots on core 0 (cpu0), so cpu0 is never
+parked. The tool **verifies the APIC ID of every CPU as it comes up**
 and aborts if the mapping is not what it expects.
 
 ### Boot flow
@@ -431,6 +465,7 @@ at a time, in order, and checks each APIC ID.
 | Pinned **SHA-256** of the upstream unlock script, checked at install and every run | a changed or tampered script running as root |
 | Refuses if the GPU governor / OC services are already running | two programs talking to the SMU mailbox at once |
 | **Resumable test**: a `.testing` marker per core | a freeze mid-test being forgotten. Next run marks that core BAD |
+| Core-0 boards: opt-in only (`--allow-core0`), core 0 tested first, no unlock after it fails or freezes (v1.3) | running a bad boot core that can't be parked |
 | Kill switches: `/etc/bc250-7c.disable` or `bc250.7c=off` | being locked into the feature |
 
 ### Files installed
@@ -441,6 +476,7 @@ at a time, in order, and checks each APIC ID.
 | `/usr/local/lib/bc250-7c/bc250-unlock-cores.py` | upstream unlock script (checksum pinned) |
 | `/usr/local/sbin/bc250-cpu-online` | upstream CPU onliner (checksum pinned) |
 | `/etc/bc250-cpu-online.conf` | which CPUs stay parked (`PARKED_APICS`) |
+| `/etc/bc250-7c.allow-core0` | only on core-0 boards that opted in with `--allow-core0` |
 | `/etc/systemd/system/bc250-7c-unlock.service` | writes the mask once per cold boot |
 | `/etc/systemd/system/bc250-cpu-online.service` | onlines the good CPUs, clears the marker |
 | `/var/lib/bc250-7c/` | factory mask, test results, attempt marker (SteamOS: `/home/.steamos/offload/var/lib/bc250-7c/`) |
