@@ -41,7 +41,7 @@ MASK_REG = 0x5A870
 CONF = "/etc/bc250-cpu-online.conf"
 FACTORY = STATE + "/factory-mask"    # core mask as shipped (the register reads 0xFF after an unlock)
 SCOPE = STATE + "/test-all"          # present = "autotest --all": the factory-enabled cores 1-7 are tested too
-VERSION = "1.2"
+VERSION = "1.2.1"
 MAX_TRIES = 3                        # unlock attempts per cold boot cycle before giving up
 
 
@@ -540,6 +540,30 @@ def attempt():
     return tries, kv_.get("stage", "written")
 
 
+REBOOT_LINE = "warm-rebooting to apply"            # logged by cmd_run right before the unlock reboot
+SHUTDOWN_DONE = ("Stopped target Local File Systems", "Reached target System Reboot", "Reached target reboot.target")
+
+
+def prev_boot_shutdown():
+    """Did Linux finish shutting down after the unlock reboot in the previous boot? Read from its journal:
+    True  = our reboot line is there and the shutdown got as far as unmounting the filesystems (so a hang after
+            that was in the firmware, while it started up with all cores on);
+    False = our reboot line is there, but the log stops before that (Linux itself hung while shutting down);
+    None  = can't tell (no persistent journal, or the previous boot wasn't an unlock attempt)."""
+    try:
+        r = subprocess.run(["journalctl", "-b", "-1", "-n", "600", "-o", "cat", "--no-pager"],
+                           capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    lines = r.stdout.splitlines()
+    idx = [i for i, l in enumerate(lines) if REBOOT_LINE in l]
+    if not idx:
+        return None
+    return any(m in l for l in lines[idx[-1] + 1:] for m in SHUTDOWN_DONE)
+
+
 def set_attempt(tries, stage):
     write_file_sync(MARK, "tries=%d\nstage=%s\n" % (tries, stage))
 
@@ -594,6 +618,9 @@ def next_step(m, f, ex, pk):
     if f is None or not ex:
         return "warn", "Install first:  sudo ./install.sh"
     at = attempt()
+    if at and m != 0xFF and at[1] == "firmware-hang":
+        return "warn", ("This board hangs in the firmware (before Linux starts) when all CPU cores are on, so the "
+                        "unlock can't work here: running on the stock cores. Nothing to fix on your side.")
     if at and m != 0xFF and (at[1] == "booted-ff" or at[0] >= MAX_TRIES):
         return "warn", "The unlock stopped after a hang. Check  journalctl -b -1  if you like, then:  sudo bc250-7c reset"
     if os.path.exists(STATE + "/no-good-extra-core"):
@@ -641,6 +668,8 @@ def cmd_status():
         kv("Unlock attempt pending", "no")
     elif at[1] == "booted-ff":
         kv("Unlock attempt pending", RD + "YES: the unlocked boot hung, no auto-retry (see Next step)" + RS)
+    elif at[1] == "firmware-hang":
+        kv("Unlock attempt pending", RD + "stopped: the firmware hangs with all cores on (see Next step)" + RS)
     else:
         kv("Unlock attempt pending", "attempt %d of %d did not finish%s" % (at[0], MAX_TRIES, ", will retry on next boot" if at[0] < MAX_TRIES else ", gave up"))
     if ex:
@@ -680,6 +709,15 @@ def cmd_run():
         if at[1] == "booted-ff":
             log("the last unlocked boot started but never finished: NOT retrying. "
                 "Check  journalctl -b -1, then:  sudo bc250-7c reset"); return 0
+        if at[1] == "firmware-hang":
+            log("this board hangs in the firmware (before Linux) with all cores on: NOT retrying, staying on the "
+                "factory cores. To try again anyway:  sudo bc250-7c reset"); return 0
+        if prev_boot_shutdown():
+            set_attempt(at[0], "firmware-hang")
+            log("FIRMWARE HANG: Linux shut down cleanly for the unlock reboot, but the board never booted with all "
+                "cores on and came back with the factory mask (it lost power or reset itself). The firmware can't "
+                "start with these cores on, and parking can't help with that. Not retrying; staying on the "
+                "factory cores. To try again anyway:  sudo bc250-7c reset"); return 0
         if at[0] >= MAX_TRIES:
             log("the unlock reboot hung %d times in a row: giving up. To try again:  sudo bc250-7c reset" % at[0]); return 0
         tries = at[0] + 1
@@ -696,7 +734,7 @@ def cmd_run():
         if active(u):
             log("REFUSING: %s is active (shares the SMU mailbox)" % u); return 1
     set_attempt(tries, "written")
-    log("mask 0x77 -> writing 0xFF")
+    log("mask 0x%02X -> writing 0xFF" % m)
     cmd = ["/usr/bin/python3", "-I", UPSTREAM] + ([] if f == 0x77 else ["-f"])   # -f: upstream only knows 0x77
     r = subprocess.run(cmd)
     after = read_mask()
@@ -735,7 +773,7 @@ def cmd_reset():
     if at is None:
         say("ok", "No unlock attempt is pending. Nothing to reset."); return 0
     os.unlink(MARK)
-    say("ok", "Cleared the unfinished unlock attempt (%d tries, last stage: %s)." % at)
+    say("ok", "Cleared the unfinished unlock attempt (%d %s, last stage: %s)." % (at[0], "try" if at[0] == 1 else "tries", at[1]))
     say("info", "The next boot unlocks again. A cold boot shows two boots in a row.")
     ask_reboot()
     return 0

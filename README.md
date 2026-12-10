@@ -66,7 +66,7 @@ re-applies itself on every cold boot, with a clear dashboard that always tells y
 - **Live test panel** with a progress bar, per-thread load, temperature and hardware-error counter.
 - **Plain-English status** that always ends with the exact next command to run.
 - **Resumable test**: if a bad core freezes the machine, just power-cycle and run the test again. The tool remembers and marks that core bad.
-- **Fail-safe boot unit**: runs only when it is safe and never loops. If the unlock reboot hangs it retries at most 3 times, then stops.
+- **Fail-safe boot unit**: runs only when it is safe and never loops. If the unlock reboot hangs it retries at most 3 times, then stops. If the board hangs in its firmware with all cores on (something no tool can park around), it recognizes that and stops after the first try.
 - **Works with other factory layouts**: it reads which cores are fused off on *your* board instead of assuming.
 - **Clean uninstall** that puts everything back.
 
@@ -253,6 +253,25 @@ If `status` says the *unlocked* boot hung, check `journalctl -b -1` before runni
 </details>
 
 <details>
+<summary><b>Status says "the firmware hangs with all cores on"</b></summary>
+
+Since v1.2.1. The unlock wrote the mask and Linux shut down cleanly for the reboot, but the board never started
+with all 8 cores on: it hung in the firmware (no boot menu, no Linux), then lost power or reset itself, which brings
+back the factory mask. The tool reads this from the previous boot's log and stops instead of retrying.
+
+**This can't be fixed with this method.** The known unlock can only switch on *both* fused-off cores at once (the
+SMU message writes `0xFF`, nothing in between), and parking only works for cores Linux starts itself. A core that
+breaks the firmware's own startup is beyond reach. Your board runs normally on its stock cores; nothing is damaged.
+
+To try once more anyway (for example after a BIOS change): `sudo bc250-7c reset`, then reboot. If you would rather
+remove the tool: `sudo ./uninstall.sh`.
+
+How it decides: if the previous boot's log shows the shutdown got as far as unmounting the filesystems after the
+unlock reboot, the hang came after Linux, in the firmware. If the log stops earlier, or there is no saved log, it is
+treated as a Linux-side hang and retried as before (up to 3 tries).
+</details>
+
+<details>
 <summary><b>It rebooted twice when I turned it on</b></summary>
 
 Normal. After a cold boot the unlock has to be re-applied, and it only takes effect on the next reset, so the
@@ -406,7 +425,7 @@ at a time, in order, and checks each APIC ID.
 |---|---|
 | Acts only if the live mask equals the **recorded factory mask** | touching a mask it does not understand |
 | Requires `maxcpus=1` and a parked-core config | a bad core being onlined at boot |
-| **Attempt marker** written and synced *before* the write, cleared only after a successful `0xFF` boot | boot loops. If the reboot hung *before* the unlocked boot started, it retries (max 3 tries). If the unlocked boot itself started and never finished, it stops until you run `sudo bc250-7c reset` |
+| **Attempt marker** written and synced *before* the write, cleared only after a successful `0xFF` boot | boot loops. If the reboot hung *before* the unlocked boot started, it retries (max 3 tries). If the unlocked boot itself started and never finished, or the previous boot's log shows Linux shut down cleanly and the firmware hung (v1.2.1), it stops until you run `sudo bc250-7c reset` |
 | Waits for device setup (`udevadm settle`) before the unlock reboot | a reboot in the middle of driver loading, which can hang some boards |
 | Verifies the mask after the write; if wrong, **no reboot** | rebooting on a failed write |
 | Pinned **SHA-256** of the upstream unlock script, checked at install and every run | a changed or tampered script running as root |
