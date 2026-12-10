@@ -65,13 +65,18 @@ grep -qm1 'AMD BC-250' /proc/cpuinfo && ok "AMD BC-250 detected" || die "This is
 command -v systemctl >/dev/null && ok "systemd found" || die "systemd is required."
 command -v python3 >/dev/null && ok "python3 found" || die "python3 is required."
 command -v curl >/dev/null && ok "curl found" || die "curl is required."
-command -v stress-ng >/dev/null && ok "stress-ng found (used to test the CPU cores)" || die "stress-ng is required for the core test. Install it with your package manager, then run this again."
+STATE=$($H statedir 2>/dev/null); STATE=${STATE:-/var/lib/bc250-7c}
+if SN=$($H stressbin 2>/dev/null); then ok "stress-ng found (used to test the CPU cores)"
+else die "stress-ng is required for the core test. To get it: ${SN:-install the stress-ng package}. Then run this again."; fi
+if [ -L /usr/local ] || [ -d /usr/local ]; then
+  touch /usr/local/.bc250-7c-w 2>/dev/null && rm -f /usr/local/.bc250-7c-w || { [ "$(id -u)" = 0 ] && die "/usr/local is read-only here, so the tool can't be installed."; }
+fi
 for u in cyan-skillfish-governor-smu.service bc250-smu-oc.service; do
   systemctl is-active --quiet "$u" && info "$u is running: fine, the unlock runs before it at boot and never at the same time."
 done
 BL=none
-if [ -f /etc/default/limine ] && command -v limine-update >/dev/null; then BL=limine; ok "Limine bootloader found (set up automatically)"
-else info "Bootloader is not Limine: you will need to add 'maxcpus=1' to the kernel options yourself."; fi
+if BLNAME=$($H bootopt name 2>/dev/null); then BL=auto; ok "Bootloader: $BLNAME (set up automatically)"
+else info "Bootloader not recognized (Limine, GRUB, rpm-ostree): you will need to add 'maxcpus=1' to the kernel options yourself."; fi
 MASK=unknown
 if [ "$(id -u)" = 0 ]; then
   out=$($H detect 2>&1) || die "$(echo "$out" | sed 's/\x1b\[[0-9;]*m//g; s/^ *\[[^]]*\] *//')"
@@ -104,21 +109,19 @@ NEEDREBOOT=0
 if grep -qw 'maxcpus=1' /proc/cmdline; then ok "already set"
 else
   case $BL in
-    limine)
-      grep -q 'maxcpus=1' /etc/default/limine || { cp -n /etc/default/limine /etc/default/limine.bak.bc250-7c
-        echo 'KERNEL_CMDLINE[default]+=" maxcpus=1"   # added by bc250-7c' >> /etc/default/limine
-        touch /var/lib/bc250-7c.limine-added 2>/dev/null; }
-      limine-update >/dev/null || die "limine-update failed"
-      ok "added to Limine (backup: /etc/default/limine.bak.bc250-7c)"; NEEDREBOOT=1
-      if BC=$(python3 -I "$HERE/bin/bc250-7c" bootcheck 2>&1); then ok "$BC"
-      else warn "$BC"; warn "Fix that before rebooting, or the unlock will refuse (sudo bc250-7c status explains it)."; fi ;;
+    auto)
+      [ -e /run/ostree-booted ] && info "rpm-ostree makes a new deployment for this: it can take a minute."
+      out=$($H bootopt add 2>&1); rc=$?
+      [ $rc = 0 ] || die "$out
+         Fix that before rebooting, or the unlock will refuse (sudo bc250-7c status explains it)."
+      ok "$out"; NEEDREBOOT=1 ;;
     *) die "Add 'maxcpus=1' to your kernel command line (grubby / rpm-ostree kargs / grub config), reboot, then run this again." ;;
   esac
 fi
 
 # ---------------------------------------------------------------- 3. download
 step "Downloading and verifying the unlock tools"
-install -d "$LIB" /var/lib/bc250-7c/test /usr/local/sbin
+install -d "$LIB" "$STATE/test" /usr/local/sbin
 fetch "$UP_UNLOCK_URL" "$UP_UNLOCK_SHA" "$LIB/bc250-unlock-cores.py"; ok "unlock script  (rw-r-r-0644/bc250-core-unlock, checksum verified)"
 fetch "$UP_ONLINE_URL" "$UP_ONLINE_SHA" /usr/local/sbin/bc250-cpu-online; ok "CPU onliner   (evilpotato/bc250-partial-core-unlock, checksum verified)"
 chmod 0755 /usr/local/sbin/bc250-cpu-online; chmod 0644 "$LIB/bc250-unlock-cores.py"
@@ -129,7 +132,7 @@ install -m 0755 "$HERE/bin/bc250-7c" "$LIB/bc250-7c"; ln -sf "$LIB/bc250-7c" /us
 python3 -I "$LIB/bc250-7c" record >/dev/null || die "could not save the factory core mask"; ok "factory core mask saved"
 PK=""; for c in $EXTRAS; do PK="$PK $((2*c)) $((2*c+1))"; done; PK=${PK# }
 [ -f /etc/bc250-cpu-online.conf ] && cp -n /etc/bc250-cpu-online.conf /etc/bc250-cpu-online.conf.bak.bc250-7c
-TESTED=1; for c in $EXTRAS; do [ -f "/var/lib/bc250-7c/test/core$c.result" ] || TESTED=0; done
+TESTED=1; for c in $EXTRAS; do [ -f "$STATE/test/core$c.result" ] || TESTED=0; done
 if [ "$TESTED" = 1 ] && grep -q '^PARKED_APICS=' /etc/bc250-cpu-online.conf 2>/dev/null; then
   ok "update: your test results and core settings are kept"
 else
@@ -137,16 +140,38 @@ else
 fi
 install -m 0644 "$HERE/systemd/bc250-7c-unlock.service" /etc/systemd/system/
 install -m 0644 "$HERE/systemd/bc250-cpu-online.service" /etc/systemd/system/
+if [ "$STATE" != /var/lib/bc250-7c ]; then   # SteamOS: state lives on /home, so wait for it at boot
+  for u in bc250-7c-unlock bc250-cpu-online; do
+    install -d "/etc/systemd/system/$u.service.d"
+    printf '[Unit]\nRequiresMountsFor=%s\n' "$STATE" > "/etc/systemd/system/$u.service.d/20-state.conf"
+  done
+fi
+if [ -d /etc/atomic-update.conf.d ]; then     # SteamOS: keep our /etc files across OS updates
+  cat > /etc/atomic-update.conf.d/bc250-7c.conf <<KEEP
+/etc/bc250-cpu-online.conf
+/etc/bc250-7c.disable
+/etc/systemd/system/bc250-7c-unlock.service
+/etc/systemd/system/bc250-cpu-online.service
+/etc/systemd/system/bc250-7c-unlock.service.d/**
+/etc/systemd/system/bc250-cpu-online.service.d/**
+/etc/systemd/system/sysinit.target.wants/bc250-7c-unlock.service
+/etc/systemd/system/sysinit.target.wants/bc250-cpu-online.service
+KEEP
+  ok "kept across SteamOS updates (/etc/atomic-update.conf.d/bc250-7c.conf)"
+fi
 systemctl daemon-reload
 systemctl enable bc250-7c-unlock.service bc250-cpu-online.service >/dev/null 2>&1 && ok "boot services enabled"
-echo "$SECS" > /var/lib/bc250-7c/test-seconds
+echo "$SECS" > "$STATE/test-seconds"
+command -v restorecon >/dev/null && restorecon -RF "$LIB" /usr/local/sbin/bc250-cpu-online /usr/local/sbin/bc250-7c \
+  /etc/systemd/system/bc250-7c-unlock.service /etc/systemd/system/bc250-cpu-online.service "$STATE" 2>/dev/null   # SELinux (Bazzite/Fedora)
 
 # ---------------------------------------------------------------- 5. what next
 step "Done. Here is what happens next"
 cat <<TXT
 
   ${Bd}1. Reboot${R}$([ "$NEEDREBOOT" = 1 ] && echo " (needed: the kernel option was just added)")
-     In the Limine menu, boot the top linux-cachyos-bc250 entry (not a snapshot).
+$(if [ -f /etc/default/limine ]; then echo "     In the Limine menu, boot the top linux-cachyos-bc250 entry (not a snapshot)."
+  else echo "     In the boot menu, boot the default (top) entry."; fi)
      On a cold boot you will see TWO boots in a row. That is the unlock,
      it is normal and takes about 30 seconds extra.
 

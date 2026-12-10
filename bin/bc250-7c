@@ -11,12 +11,26 @@ Subcommands (run as root):
   autotest --all [SECONDS]   also test the factory-enabled cores 1-7, so a bad stock core can be parked too
   finalize               turn test results into PARKED_APICS in /etc/bc250-cpu-online.conf
   retest [CORE|--all]    forget results and test again
+  bootopt add|remove|check   set up maxcpus=1 with this system's bootloader (Limine, GRUB, rpm-ostree, grubby)
 
 Fail-safe design: see README.  Kill switch: bc250.7c=off on the kernel line, or /etc/bc250-7c.disable.
 """
-import os, sys, struct, hashlib, subprocess, time, re
+import os, sys, struct, hashlib, subprocess, time, re, shutil, glob
 
-STATE = "/var/lib/bc250-7c"
+
+def os_release_id():
+    try:
+        for line in open("/etc/os-release"):
+            if line.startswith("ID="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return ""
+
+
+# SteamOS replaces /var on OS updates, so keep state on /home there (like Valve's own offload dirs).
+STEAMOS = os_release_id() == "steamos"
+STATE = "/home/.steamos/offload/var/lib/bc250-7c" if STEAMOS else "/var/lib/bc250-7c"
 MARK = STATE + "/attempt"
 TESTDIR = STATE + "/test"
 LIB = "/usr/local/lib/bc250-7c"
@@ -27,7 +41,7 @@ MASK_REG = 0x5A870
 CONF = "/etc/bc250-cpu-online.conf"
 FACTORY = STATE + "/factory-mask"    # core mask as shipped (the register reads 0xFF after an unlock)
 SCOPE = STATE + "/test-all"          # present = "autotest --all": the factory-enabled cores 1-7 are tested too
-VERSION = "1.1.2"
+VERSION = "1.2"
 MAX_TRIES = 3                        # unlock attempts per cold boot cycle before giving up
 
 
@@ -100,10 +114,49 @@ def parked():
     return None
 
 
-# ---------------------------------------------------------------- boot entry check (maxcpus=1)
+# ---------------------------------------------------------------- kernel option maxcpus=1, per bootloader
+# Supported: Limine (CachyOS), rpm-ostree kargs (Bazzite / Fedora Atomic), grubby (Fedora), plain GRUB
+# via /etc/default/grub (SteamOS, Arch, Debian/Ubuntu). Everything we add is tagged so uninstall finds it.
+KOPT = "maxcpus=1"
+TAG = "# added by bc250-7c"
 LIMINE_DEFAULT = "/etc/default/limine"
+LIMINE_LINE = 'KERNEL_CMDLINE[default]+=" maxcpus=1"   ' + TAG
+GRUB_DEFAULT = "/etc/default/grub"
+GRUB_LINE = 'GRUB_CMDLINE_LINUX_DEFAULT="${GRUB_CMDLINE_LINUX_DEFAULT} maxcpus=1"   ' + TAG
+BL_NAMES = {"ostree": "rpm-ostree kernel arguments (Bazzite / Fedora Atomic)", "limine": "Limine",
+            "grubby": "GRUB, managed with grubby (Fedora)", "grub": "GRUB (/etc/default/grub)"}
 
 
+SAFE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"   # never the caller's PATH: we run as root
+
+
+def which(cmd):
+    return shutil.which(cmd, path=SAFE_PATH)
+
+
+def run_out(cmd, timeout=300):
+    """(returncode, stdout+stderr) of a command; (127, msg) if it can't run."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "") + (r.stderr or "")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 127, str(e)
+
+
+def bootloader():
+    """Which bootloader backend manages the kernel options here, or None if we can't do it automatically."""
+    if os.path.exists("/run/ostree-booted") and which("rpm-ostree"):
+        return "ostree"
+    if os.path.exists(LIMINE_DEFAULT) and which("limine-update"):
+        return "limine"
+    if which("grubby") and os.path.isdir("/boot/loader/entries"):
+        return "grubby"
+    if os.path.exists(GRUB_DEFAULT) and grub_regen_cmd():
+        return "grub"
+    return None
+
+
+# --- Limine
 def limine_conf():
     """Path of the generated limine.conf, or None."""
     esp = []
@@ -139,48 +192,281 @@ def limine_entries(path):
     return [(e["name"], e["ver"], e["cmd"] or "", e["snap"]) for e in out if e["cmd"] is not None]
 
 
-def boot_diag():
-    """Why maxcpus=1 is (not) active. Returns (ok, message, fix) where fix is 'limine-update' or None."""
-    if "maxcpus=1" in cmdline():
-        return True, "maxcpus=1 is active", None
-    if not os.path.exists(LIMINE_DEFAULT):
-        return False, "maxcpus=1 is missing. Add it to your bootloader's kernel options, then reboot.", None
-    if not any(re.match(r"\s*KERNEL_CMDLINE\[.*maxcpus=1", l) for l in open(LIMINE_DEFAULT)):
-        return False, "maxcpus=1 is not in %s. Run the installer again:  sudo ./install.sh" % LIMINE_DEFAULT, None
-    conf = limine_conf()
-    if conf is None:
-        return False, "maxcpus=1 is in %s but limine.conf wasn't found. Run  sudo limine-update  and reboot." % LIMINE_DEFAULT, "limine-update"
+def limine_template_has():
     try:
-        ents = limine_entries(conf)
+        return any(re.match(r"\s*KERNEL_CMDLINE\[.*maxcpus=1", l) for l in open(LIMINE_DEFAULT))
     except OSError:
-        return False, "can't read %s (run as root)." % conf, None
-    ver = os.uname().release
-    mine = [e for e in ents if e[1] == ver and not e[3]]
-    if not mine or not all("maxcpus=1" in e[2].split() for e in mine):
-        return False, ("The boot menu was not updated: %s has no maxcpus=1 for kernel %s. "
-                       "Fix: run  sudo limine-update  then reboot." % (conf, ver)), "limine-update"
-    bc = [e[0] for e in ents if not e[3] and "bc250" in e[0] and "maxcpus=1" in e[2].split()]
-    target = bc[0] if bc else mine[0][0]
-    if bc and "bc250" not in ver:
-        why = "a different kernel (%s)" % ver
+        return False
+
+
+def limine_entry_ok():
+    conf = limine_conf(); ver = os.uname().release
+    try:
+        return bool(conf) and any(e[1] == ver and not e[3] and KOPT in e[2].split() for e in limine_entries(conf))
+    except OSError:
+        return False
+
+
+# --- GRUB (/etc/default/grub)
+def grub_cfg():
+    """The generated grub.cfg, or None if it isn't in a usual place."""
+    cands = ["/boot/grub/grub.cfg", "/boot/grub2/grub.cfg"]
+    for pat in ("/boot/efi/EFI/*/grub.cfg", "/efi/EFI/*/grub.cfg", "/esp/efi/*/grub.cfg", "/esp/efi/*/grub/grub.cfg"):
+        cands += sorted(glob.glob(pat))
+    for f in cands:
+        if os.path.isfile(f): return f
+    return None
+
+
+def grub_regen_cmd():
+    for c in ("steamos-update-grub", "update-grub"):
+        if which(c): return [which(c)]
+    for c, out in (("grub-mkconfig", "/boot/grub/grub.cfg"), ("grub2-mkconfig", "/boot/grub2/grub.cfg")):
+        if which(c) and os.path.isdir(os.path.dirname(out)): return [which(c), "-o", out]
+    return None
+
+
+def grub_template_has():
+    files = [GRUB_DEFAULT] + sorted(glob.glob("/etc/default/grub.d/*.cfg"))
+    for f in files:
+        try:
+            if any(re.match(r"\s*GRUB_CMDLINE_LINUX(_DEFAULT)?=.*\bmaxcpus=1\b", l) for l in open(f)): return True
+        except OSError:
+            pass
+    return False
+
+
+def grub_cfg_has():
+    """True/False if grub.cfg was found and read, None if it can't be checked."""
+    cfg = grub_cfg()
+    if not cfg: return None
+    try:
+        return any(re.match(r"\s*linux(efi)?\s", l) and KOPT in l.split() for l in open(cfg, errors="replace"))
+    except OSError:
+        return None
+
+
+# --- rpm-ostree / grubby
+def ostree_has():
+    """maxcpus=1 in the kernel arguments of the next deployment (rpm-ostree kargs) or in any ostree boot entry."""
+    rc, out = run_out(["rpm-ostree", "kargs"], timeout=60)
+    if rc == 0 and KOPT in out.split():
+        return True
+    for f in glob.glob("/boot/loader/entries/ostree-*.conf"):
+        try:
+            if any(l.startswith("options") and KOPT in l.split() for l in open(f)): return True
+        except OSError:
+            pass
+    return False
+
+
+def grubby_has():
+    rc, out = run_out(["grubby", "--info=DEFAULT"], timeout=60)
+    m = re.search(r'^args="?([^"\n]*)', out, re.M)
+    return rc == 0 and m is not None and KOPT in m.group(1).split()
+
+
+# --- the generic part
+def kopt_next_boot(bl=None):
+    """(ok, detail): will the next normal boot have maxcpus=1?"""
+    bl = bl or bootloader()
+    if bl == "ostree":
+        return (True, "rpm-ostree kernel arguments include maxcpus=1") if ostree_has() else \
+               (False, "maxcpus=1 is not in your rpm-ostree kernel arguments")
+    if bl == "limine":
+        if not limine_template_has():
+            return False, "maxcpus=1 is not in %s" % LIMINE_DEFAULT
+        if not limine_entry_ok():
+            return False, "the boot menu was not updated: %s has no maxcpus=1 for kernel %s" % (limine_conf() or "limine.conf", os.uname().release)
+        return True, "boot menu entry for %s has maxcpus=1" % os.uname().release
+    if bl == "grubby":
+        return (True, "the default boot entry has maxcpus=1") if grubby_has() else \
+               (False, "the default boot entry (grubby --info=DEFAULT) has no maxcpus=1")
+    if bl == "grub":
+        if not grub_template_has():
+            return False, "maxcpus=1 is not in %s" % GRUB_DEFAULT
+        if grub_cfg_has() is False:
+            return False, "the boot menu was not updated: %s has no maxcpus=1" % grub_cfg()
+        return True, "GRUB has maxcpus=1" + ("" if grub_cfg_has() else " (in %s; grub.cfg not found to double-check)" % GRUB_DEFAULT)
+    return False, "unknown bootloader"
+
+
+def fix_label(bl):
+    return {"ostree": "rpm-ostree kargs --append-if-missing=maxcpus=1", "limine": "limine-update",
+            "grubby": "grubby --update-kernel=ALL --args=maxcpus=1",
+            "grub": " ".join(os.path.basename(x) if i == 0 else x for i, x in enumerate(grub_regen_cmd() or ["update-grub"]))}.get(bl)
+
+
+def backup(path):
+    b = path + ".bak.bc250-7c"
+    if not os.path.exists(b):
+        shutil.copy2(path, b)
+    return b
+
+
+def append_line(path, line):
+    with open(path) as f: txt = f.read()
+    with open(path, "a") as f:
+        f.write(("" if txt.endswith("\n") or not txt else "\n") + line + "\n")
+
+
+def kopt_add():
+    """Add maxcpus=1 for the next boot with this system's bootloader. Returns (rc, message):
+    rc 0 = done (or already there), 1 = failed, 2 = no supported bootloader (do it by hand)."""
+    bl = bootloader()
+    if bl is None:
+        return 2, "No supported bootloader found (Limine, GRUB, rpm-ostree). Add 'maxcpus=1' to your kernel options yourself."
+    if kopt_next_boot(bl)[0]:
+        return 0, "maxcpus=1 is already set for the next boot (%s)" % BL_NAMES[bl]
+    if bl == "ostree":
+        rc, out = run_out(["rpm-ostree", "kargs", "--append-if-missing=" + KOPT], timeout=900)
+        if rc != 0:
+            return 1, "rpm-ostree kargs failed: %s" % (out.strip().splitlines() or ["?"])[-1]
+    elif bl == "limine":
+        if not limine_template_has():
+            b = backup(LIMINE_DEFAULT); append_line(LIMINE_DEFAULT, LIMINE_LINE)
+            log("added maxcpus=1 to %s (backup: %s)" % (LIMINE_DEFAULT, b))
+        rc, out = run_out(["limine-update"])
+        if rc != 0:
+            return 1, "limine-update failed. Run it yourself to see the error:  sudo limine-update"
+    elif bl == "grubby":
+        rc, out = run_out(["grubby", "--update-kernel=ALL", "--args=" + KOPT])
+        if rc != 0:
+            return 1, "grubby failed: %s" % (out.strip().splitlines() or ["?"])[-1]
+    elif bl == "grub":
+        if not grub_template_has():
+            b = backup(GRUB_DEFAULT); append_line(GRUB_DEFAULT, GRUB_LINE)
+            log("added maxcpus=1 to %s (backup: %s)" % (GRUB_DEFAULT, b))
+        rc, out = run_out(grub_regen_cmd())
+        if rc != 0:
+            return 1, "%s failed: %s" % (" ".join(grub_regen_cmd()), (out.strip().splitlines() or ["?"])[-1])
+    ok, detail = kopt_next_boot(bl)
+    if not ok:
+        return 1, "maxcpus=1 was added, but the check afterwards failed: %s" % detail
+    return 0, "added with %s: %s" % (BL_NAMES[bl], detail)
+
+
+def kopt_remove():
+    """Take out what kopt_add put in. Returns (rc, message): 0 removed / nothing to do, 1 failed or left over."""
+    bl = bootloader()
+    if bl == "ostree":
+        if not ostree_has(): return 0, "maxcpus=1 is not in the rpm-ostree kernel arguments"
+        rc, out = run_out(["rpm-ostree", "kargs", "--delete-if-present=" + KOPT], timeout=900)
+        return (0, "removed maxcpus=1 from the rpm-ostree kernel arguments") if rc == 0 else \
+               (1, "rpm-ostree kargs --delete-if-present=maxcpus=1 failed: run it by hand")
+    if bl == "grubby":
+        rc, out = run_out(["grubby", "--update-kernel=ALL", "--remove-args=" + KOPT])
+        return (0, "removed maxcpus=1 from every boot entry (grubby)") if rc == 0 else (1, "grubby failed: run  sudo grubby --update-kernel=ALL --remove-args=maxcpus=1")
+    if bl == "limine":   # v1.0 wrote this line without the tag, so match the line itself
+        path, pat, regen, has = LIMINE_DEFAULT, r'^KERNEL_CMDLINE\[default\]\+=" maxcpus=1"', ["limine-update"], limine_template_has
+    elif bl == "grub":
+        path, pat, regen, has = GRUB_DEFAULT, r"^GRUB_CMDLINE_LINUX_DEFAULT=.*maxcpus=1.*" + re.escape(TAG), grub_regen_cmd(), grub_template_has
+    elif KOPT in cmdline():
+        return 1, "no supported bootloader: remove maxcpus=1 from your kernel options yourself"
     else:
-        why = "a snapshot entry" if any(e[1] == ver and e[3] for e in ents) else "an older or different entry"
-    return False, ("The boot menu is correct, but this boot used %s without maxcpus=1 (Limine can remember the last "
-                   "choice). Reboot and pick the top '%s' entry, not a snapshot." % (why, target)), None
+        return 0, "maxcpus=1 is not in use"
+    lines = open(path).read().splitlines(True)
+    keep = [l for l in lines if not re.match(pat, l)]
+    if len(keep) == len(lines) and not has():
+        return 0, "maxcpus=1 is not in %s" % path
+    if len(keep) != len(lines):
+        with open(path, "w") as f: f.writelines(keep)
+        if run_out(regen)[0] != 0:
+            return 1, "removed maxcpus=1 from %s, but regenerating the boot menu failed: run  sudo %s" % (path, " ".join(regen))
+    if has():
+        return 1, "a 'maxcpus=1' this tool didn't add is still in %s: remove it by hand" % path
+    return 0, "removed maxcpus=1 from %s and regenerated the boot menu" % path
+
+
+def boot_diag():
+    """Why maxcpus=1 is (not) active. Returns (ok, message, fix): fix is the command 'Fix it now' runs, or None."""
+    if KOPT in cmdline():
+        return True, "maxcpus=1 is active", None
+    bl = bootloader()
+    if bl is None:
+        return False, "maxcpus=1 is missing. Add it to your bootloader's kernel options, then reboot.", None
+    ok, detail = kopt_next_boot(bl)
+    if not ok:
+        detail = detail if detail.startswith("maxcpus") else detail[0].upper() + detail[1:]
+        return False, "%s. Fix: run  sudo bc250-7c bootopt add  then reboot." % detail, fix_label(bl)
+    if bl == "limine":
+        ents = limine_entries(limine_conf()); ver = os.uname().release
+        mine = [e for e in ents if e[1] == ver and not e[3]]
+        bc = [e[0] for e in ents if not e[3] and "bc250" in e[0] and KOPT in e[2].split()]
+        target = bc[0] if bc else (mine[0][0] if mine else "default")
+        if bc and "bc250" not in ver:
+            why = "a different kernel (%s)" % ver
+        else:
+            why = "a snapshot entry" if any(e[1] == ver and e[3] for e in ents) else "an older or different entry"
+        return False, ("The boot menu is correct, but this boot used %s without maxcpus=1 (Limine can remember the last "
+                       "choice). Reboot and pick the top '%s' entry, not a snapshot." % (why, target)), None
+    if bl == "ostree":
+        return False, ("maxcpus=1 is in your rpm-ostree kernel arguments but not in this boot. Reboot to apply it. "
+                       "If you already did, you picked an older deployment in the boot menu: pick the top entry."), None
+    return False, ("maxcpus=1 is in the boot menu but not in this boot. Reboot and pick the default (top) entry."), None
 
 
 def fix_boot():
-    """Run limine-update and re-check the generated entries. Returns True if they now have maxcpus=1."""
-    if subprocess.call(["limine-update"], stdout=subprocess.DEVNULL) != 0:
-        say("bad", "limine-update failed. Run it yourself to see the error:  sudo limine-update"); return False
-    conf = limine_conf()
-    ver = os.uname().release
-    good = conf and any(e[1] == ver and not e[3] and "maxcpus=1" in e[2].split() for e in limine_entries(conf))
-    if good:
-        say("ok", "Boot menu updated: the %s entry now has maxcpus=1." % ver)
-    else:
-        say("bad", "limine-update ran, but the boot entry still has no maxcpus=1. Check %s." % (conf or "your limine.conf"))
-    return bool(good)
+    """Add maxcpus=1 / regenerate the boot menu, then re-check. Returns True if the next boot will have it."""
+    rc, msg = kopt_add()
+    say("ok" if rc == 0 else "bad", msg)
+    return rc == 0
+
+
+# ---------------------------------------------------------------- stress-ng (Homebrew on Bazzite / SteamOS)
+def stress_bin():
+    p = which("stress-ng")
+    if p: return p
+    for d in ("/home/linuxbrew/.linuxbrew/bin", "/var/home/linuxbrew/.linuxbrew/bin"):
+        if os.access(d + "/stress-ng", os.X_OK): return d + "/stress-ng"
+    return None
+
+
+def root_only(path):
+    """True if root alone can change this file and every directory above it (after resolving symlinks)."""
+    p = os.path.realpath(path)
+    while True:
+        try: st = os.stat(p)
+        except OSError: return False
+        if st.st_uid != 0 or st.st_mode & 0o022: return False
+        if p == "/": return True
+        p = os.path.dirname(p)
+
+
+NOBODY = (65534, 65534)
+
+
+def stress_cmd():
+    """([argv0], drop-kwargs) for stress-ng, or None. Root only for a binary found on SAFE_PATH whose resolved file and
+    every directory above it only root can change (so it can't be swapped between check and exec). Anything else, such
+    as a Homebrew copy, always runs as nobody, never as its file owner: stress-ng doesn't need root."""
+    found = stress_bin()
+    if not found:
+        return None
+    real = os.path.realpath(found)                     # resolve once: the checked file is the one we run
+    if found == which("stress-ng") and root_only(real):
+        return real, {}
+    return real, {"user": NOBODY[0], "group": NOBODY[1], "extra_groups": []}
+
+
+def stress_works():
+    """Run 'stress-ng --version' the way the test will run it. False if it can't start (e.g. nobody can't read it)."""
+    sc = stress_cmd()
+    if not sc:
+        return False
+    try:
+        return subprocess.run([sc[0], "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              cwd="/", timeout=30, **sc[1]).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def stress_hint():
+    if os.path.exists("/run/ostree-booted"):
+        return "brew install stress-ng   (as your normal user, not sudo; Bazzite ships Homebrew)"
+    if STEAMOS:
+        return "install Homebrew (https://brew.sh) as the deck user, then:  brew install stress-ng"
+    return "install the stress-ng package with your package manager"
 
 
 def write_file_sync(path, text):
@@ -363,8 +649,8 @@ def cmd_status():
             print(core_line(c))
     if not bok and f is not None:
         print(); say("bad", BD + "Why maxcpus=1 is missing:" + RS + " " + bmsg)
-        if bfix == "limine-update" and sys.stdin.isatty() and sys.stdout.isatty():
-            try: a = input("  %s Fix it now (runs limine-update)? [Y/n] " % (TAGS["run"] + RS)).strip().lower()
+        if bfix and sys.stdin.isatty() and sys.stdout.isatty():
+            try: a = input("  %s Fix it now (runs %s)? [Y/n] " % (TAGS["run"] + RS, bfix)).strip().lower()
             except EOFError: a = "n"
             if a in ("", "y", "yes") and fix_boot():
                 ask_reboot()
@@ -535,9 +821,10 @@ def render(core, a, b, el, secs, ua, ub, temp, errs, extras, peak=None):
 
 
 def run_stress_with_display(core, a, b, secs, extras, before):
-    proc = subprocess.Popen(["stress-ng", "--cpu", "2", "--taskset", "%d,%d" % (a, b), "--cpu-method", "all",
+    sb, drop = stress_cmd()
+    proc = subprocess.Popen([sb, "--cpu", "2", "--taskset", "%d,%d" % (a, b), "--cpu-method", "all",
                              "--verify", "-t", "%ds" % secs, "--metrics-brief"],
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/", **drop)
     pa, pb = cpu_ticks(a), cpu_ticks(b)
     t0 = time.monotonic(); last_err = 0; errs = 0; drawn = 0; ua = ub = 0.0; peak = 0.0
     while proc.poll() is None:
@@ -629,6 +916,13 @@ def cmd_autotest(secs, want_all=False):
         say("warn", "Steam is running. Close games and Steam first: they load other cores and muddy the result.")
     if not todo:
         say("ok", "Every CPU core in scope has been tested already."); return cmd_status()
+    if not stress_bin():
+        say("bad", "stress-ng is needed to test the CPU cores, and it isn't installed.")
+        say("info", "Install it:  " + stress_hint()); return 1
+    if not stress_works():                    # would otherwise fail every core and mark them BAD
+        say("bad", "stress-ng was found (%s) but doesn't start. A copy outside the system folders runs as the user"
+            " 'nobody', so it must be readable by everyone." % stress_bin())
+        say("info", "Fix the permissions, or install the distro's stress-ng package."); return 1
     pk = parked()
     if all_scope() and not covered(todo, pk):
         # Stock cores are online after a normal boot. Park everything still to test (plus every core
@@ -744,7 +1038,8 @@ if __name__ == "__main__":
               "  autotest --all  also test the factory-enabled cores 1-7, to park a bad stock core\n"
               "  finalize        apply the test results, then reboot\n"
               "  retest          forget results and test again (all cores, or: retest 3, retest --all)\n"
-              "  reset           clear a stuck unlock attempt so the next boot tries again" % VERSION)
+              "  reset           clear a stuck unlock attempt so the next boot tries again\n"
+              "  bootopt         kernel option maxcpus=1: check | add | remove (Limine, GRUB, rpm-ostree, grubby)" % VERSION)
         sys.exit(0)
     if c in ("-V", "--version", "version"):
         print("bc250-7c " + VERSION); sys.exit(0)
@@ -758,11 +1053,24 @@ if __name__ == "__main__":
         sys.exit(cmd_retest(sys.argv[2] if len(sys.argv) > 2 else None))
     if c == "reset":
         sys.exit(cmd_reset())
-    if c == "bootcheck":                   # used by install.sh: exit 0 if the boot menu has maxcpus=1
+    if c == "bootcheck":                   # v1.1.2 name of "bootopt check"
+        c, sys.argv[2:] = "bootopt", ["check"]
+    if c == "bootopt":                     # kernel option maxcpus=1: add | remove | check | name (used by the installers)
+        sub = sys.argv[2] if len(sys.argv) > 2 else "check"
+        if sub == "name":
+            bl = bootloader(); print(BL_NAMES.get(bl, "")); sys.exit(0 if bl else 2)
         need_root()
-        conf = limine_conf(); ver = os.uname().release
-        okk = conf and any(e[1] == ver and not e[3] and "maxcpus=1" in e[2].split() for e in limine_entries(conf))
-        print(boot_diag()[1] if not okk else "boot menu entry for %s has maxcpus=1" % ver); sys.exit(0 if okk else 1)
+        if sub == "check":
+            okk, msg = kopt_next_boot() if bootloader() else (False, "no supported bootloader")
+            print(msg); sys.exit(0 if okk else 1)
+        if sub in ("add", "remove"):
+            rc, msg = kopt_add() if sub == "add" else kopt_remove()
+            print(msg); sys.exit(rc)
+        sys.exit("usage: bc250-7c bootopt [add | remove | check | name]")
+    if c == "statedir":                    # for install.sh / uninstall.sh
+        print(STATE); sys.exit(0)
+    if c == "stressbin":                   # path of stress-ng, or how to install it (exit 1)
+        p = stress_bin(); print(p or stress_hint()); sys.exit(0 if p else 1)
     if c == "extras":                      # machine-readable, for install.sh
         e = extra_cores(); print(" ".join(map(str, e))); sys.exit(0 if e else 1)
     if c in ("detect", "record"):

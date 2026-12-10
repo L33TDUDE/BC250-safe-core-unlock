@@ -75,11 +75,11 @@ re-applies itself on every cold boot, with a clear dashboard that always tells y
 | You need | Notes |
 |---|---|
 | An **AMD BC-250** board | the installer checks and refuses on anything else |
-| **Linux with systemd** | developed on CachyOS |
+| **Linux with systemd** | developed on CachyOS. Bazzite and SteamOS supported since v1.2 (see [Bazzite and SteamOS](#bazzite-and-steamos)) |
 | **Root access** (`sudo`) | the unlock writes to the chip, so it must be root |
 | `git`, `curl`, `python3`, `stress-ng` | install commands below |
 | A way to cut power at the **PSU** | you may need it if a bad core freezes the machine |
-| **Limine** bootloader *(recommended)* | set up automatically. On GRUB or others you add one kernel option yourself, see [other bootloaders](#other-bootloaders) |
+| A supported bootloader | the kernel option is set up automatically on **Limine** (CachyOS), **rpm-ostree** (Bazzite, Fedora Atomic), **GRUB** (SteamOS, Arch, Debian/Ubuntu) and **grubby** (Fedora). Others: see [other bootloaders](#other-bootloaders) |
 
 Install the tools you may be missing:
 
@@ -92,7 +92,30 @@ sudo apt install git curl python3 stress-ng
 
 # Fedora
 sudo dnf install git curl python3 stress-ng
+
+# Bazzite (git, curl and python3 are already there; run brew as your normal user, not sudo)
+brew install stress-ng
+
+# SteamOS: install Homebrew first (https://brew.sh), as the deck user, then
+brew install stress-ng
 ```
+
+### Bazzite and SteamOS
+
+Both have a read-only system, so the installer works around it:
+
+| | Bazzite (Fedora Atomic) | SteamOS |
+|---|---|---|
+| Kernel option `maxcpus=1` | `rpm-ostree kargs` (makes a new deployment, takes a minute) | added to `/etc/default/grub`, then `update-grub` |
+| `stress-ng` | Homebrew (preinstalled) | Homebrew |
+| Helper and scripts | `/usr/local` (writable on both) | `/usr/local` |
+| Test results | `/var/lib/bc250-7c` | `/home/.steamos/offload/var/lib/bc250-7c` (SteamOS updates replace `/var`) |
+| Survives OS updates | yes | services and settings are on SteamOS's keep list (`/etc/atomic-update.conf.d/bc250-7c.conf`) |
+
+On SteamOS, set a password for `sudo` first (`passwd` in Desktop Mode). If a SteamOS update drops `maxcpus=1`, the
+unlock just refuses and you get the stock 6 cores. `sudo bc250-7c status` explains it and offers to add it again.
+
+**Not yet tested on real hardware.** Both are handled in code and tested with mocks only. Reports are welcome.
 
 ## Install
 
@@ -172,6 +195,7 @@ That is it. From now on it unlocks again on every cold boot, by itself.
 | `sudo bc250-7c retest [core]` | Forget results and test again (all cores, or one: `retest 3`; `retest --all` includes the stock cores) |
 | `sudo bc250-7c reset` | Clear a stuck unlock attempt so the next boot tries again |
 | `sudo bc250-7c detect` | Show your board's factory layout and which cores are fused off |
+| `sudo bc250-7c bootopt check` | Is `maxcpus=1` set for the next boot? (`bootopt add` / `bootopt remove` change it) |
 | `sudo bc250-7c help` | Short help (`--version` shows the version) |
 
 **Switch it off temporarily** (no uninstall needed):
@@ -240,10 +264,11 @@ board restarts once by itself (about 30 s). Warm reboots do not repeat it.
 
 Run `sudo bc250-7c status`. Since v1.1.2 it tells you which of these it is, and offers to fix the first one:
 
-- **The boot menu wasn't regenerated.** `/etc/default/limine` is only a template. Run `sudo limine-update`, then reboot.
+- **The boot menu wasn't regenerated.** `/etc/default/limine` (or `/etc/default/grub`) is only a template. It runs
+  `limine-update` (or `update-grub`) for you. Then reboot.
 - **You booted a different entry.** Snapshot entries and other kernels don't get the option, and Limine can remember
-  your last choice. Reboot and pick the top `linux-cachyos-bc250` entry.
-- **The option isn't in `/etc/default/limine`.** Run `sudo ./install.sh` again.
+  your last choice. Reboot and pick the top `linux-cachyos-bc250` entry. On Bazzite: pick the top deployment.
+- **The option isn't set at all** (for example after a SteamOS update). Run `sudo bc250-7c bootopt add`, then reboot.
 
 Check after booting: `grep -c maxcpus=1 /proc/cmdline` should print `1`.
 </details>
@@ -298,17 +323,11 @@ Nothing is lost. You can run `sudo ./uninstall.sh` to remove it.
 
 ### Other bootloaders
 
-The installer sets up **Limine** automatically. On GRUB, systemd-boot or rpm-ostree you must add the kernel option
-`maxcpus=1` yourself, reboot, and run the installer again. For example:
+The installer sets up **Limine**, **rpm-ostree**, **grubby** and **GRUB** (`/etc/default/grub`) automatically.
+You can also run it on its own: `sudo bc250-7c bootopt add | remove | check`.
 
-```bash
-# Fedora / GRUB
-sudo grubby --update-kernel=ALL --args="maxcpus=1"
-# rpm-ostree (Bazzite, Silverblue)
-rpm-ostree kargs --append=maxcpus=1
-```
-
-These other paths have not been tested by the author.
+On anything else (for example systemd-boot) add the kernel option `maxcpus=1` yourself, reboot, and run the
+installer again. Only Limine has been tested on real hardware so far.
 
 ## Remove it
 
@@ -318,8 +337,8 @@ sudo ./uninstall.sh
 ```
 
 The uninstaller stops and removes the services, deletes the helper and its saved results, restores any config it
-backed up, and removes the `maxcpus=1` option it added. If you added `maxcpus=1` yourself it asks before
-removing it, because **leaving it behind would make the next boot run on 1 CPU**. Then cold boot (PSU off for
+backed up, and removes the `maxcpus=1` option it added (Limine, GRUB, rpm-ostree, grubby). If a `maxcpus=1` it
+didn't add is left, it tells you, because **leaving it behind would make the next boot run on 1 CPU**. Then cold boot (PSU off for
 60 s) to return to the stock 6 cores.
 
 <details>
@@ -331,7 +350,9 @@ sudo rm -f /etc/systemd/system/bc250-7c-unlock.service /etc/systemd/system/bc250
 sudo rm -rf /usr/local/lib/bc250-7c /var/lib/bc250-7c
 sudo rm -f /usr/local/sbin/bc250-7c /usr/local/sbin/bc250-cpu-online /etc/bc250-cpu-online.conf
 sudo systemctl daemon-reload
-# then remove "maxcpus=1" from your bootloader config (Limine: /etc/default/limine, then: sudo limine-update)
+# then remove "maxcpus=1" from your bootloader config:
+#   Limine: /etc/default/limine, then sudo limine-update      GRUB: /etc/default/grub, then sudo update-grub
+#   Bazzite: sudo rpm-ostree kargs --delete-if-present=maxcpus=1
 ```
 </details>
 
@@ -403,7 +424,8 @@ at a time, in order, and checks each APIC ID.
 | `/etc/bc250-cpu-online.conf` | which CPUs stay parked (`PARKED_APICS`) |
 | `/etc/systemd/system/bc250-7c-unlock.service` | writes the mask once per cold boot |
 | `/etc/systemd/system/bc250-cpu-online.service` | onlines the good CPUs, clears the marker |
-| `/var/lib/bc250-7c/` | factory mask, test results, attempt marker |
+| `/var/lib/bc250-7c/` | factory mask, test results, attempt marker (SteamOS: `/home/.steamos/offload/var/lib/bc250-7c/`) |
+| `/etc/atomic-update.conf.d/bc250-7c.conf` | SteamOS only: keeps the files above in `/etc` across OS updates |
 
 ### Logs
 

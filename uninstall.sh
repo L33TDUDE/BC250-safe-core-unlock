@@ -22,14 +22,27 @@ if (( ! YES )); then
   case "${a:-Y}" in [Yy]*) ;; *) die "Cancelled. Nothing was changed." ;; esac
 fi
 
+HERE=$(cd "$(dirname "$0")" && pwd)
+HELPER="$HERE/bin/bc250-7c"; [ -f "$HELPER" ] || HELPER=/usr/local/lib/bc250-7c/bc250-7c
+STATE=$(python3 -I "$HELPER" statedir 2>/dev/null); STATE=${STATE:-/var/lib/bc250-7c}
+
+# --- kernel option maxcpus=1 (the part people forget). Before the files go: the helper does it.
+REMOVED_KOPT=0
+if [ -f "$HELPER" ]; then
+  [ -e /run/ostree-booted ] && info "rpm-ostree makes a new deployment for this: it can take a minute."
+  if out=$(python3 -I "$HELPER" bootopt remove 2>&1); then ok "$out"; REMOVED_KOPT=1; else warn "$out"; fi
+fi
+rm -f /var/lib/bc250-7c.limine-added
+
 # --- services and files
 systemctl disable --now bc250-7c-unlock.service bc250-cpu-online.service >/dev/null 2>&1
 rm -f /etc/systemd/system/bc250-7c-unlock.service /etc/systemd/system/bc250-cpu-online.service \
-      /etc/systemd/system/bc250-cpu-online.service.d/10-7c.conf
-rmdir /etc/systemd/system/bc250-cpu-online.service.d 2>/dev/null
+      /etc/systemd/system/bc250-cpu-online.service.d/10-7c.conf /etc/systemd/system/bc250-cpu-online.service.d/20-state.conf \
+      /etc/systemd/system/bc250-7c-unlock.service.d/20-state.conf /etc/atomic-update.conf.d/bc250-7c.conf
+rmdir /etc/systemd/system/bc250-cpu-online.service.d /etc/systemd/system/bc250-7c-unlock.service.d 2>/dev/null
 systemctl daemon-reload
 ok "boot services removed"
-rm -rf /usr/local/lib/bc250-7c /var/lib/bc250-7c
+rm -rf /usr/local/lib/bc250-7c /var/lib/bc250-7c "$STATE"
 rm -f /usr/local/sbin/bc250-7c /usr/local/sbin/bc250-cpu-online /etc/bc250-7c.disable
 ok "helper, state and test results removed"
 # restore the config we backed up at install time, if any
@@ -39,36 +52,12 @@ else
   rm -f /etc/bc250-cpu-online.conf
 fi
 
-# --- kernel option maxcpus=1 (the part people forget)
-REMOVED_KOPT=0
-if [ -f /etc/default/limine ] && grep -q 'maxcpus=1' /etc/default/limine; then
-  tagged=0; { [ -f /var/lib/bc250-7c.limine-added ] || grep -q 'added by bc250-7c' /etc/default/limine; } && tagged=1
-  go=1
-  if (( ! tagged && ! YES )); then
-    echo
-    warn "'maxcpus=1' is in /etc/default/limine but was not added by this tool."
-    read -r -p "  Remove it? Without the CPU-onliner service it leaves you on 1 CPU. [Y/n] " a
-    case "${a:-Y}" in [Yy]*) ;; *) go=0 ;; esac
-  fi
-  if (( go )); then
-    cp -n /etc/default/limine /etc/default/limine.bak.bc250-7c-uninstall
-    sed -i -E '/^KERNEL_CMDLINE\[default\]\+=" maxcpus=1"/d' /etc/default/limine
-    if grep -q 'maxcpus=1' /etc/default/limine; then
-      warn "a 'maxcpus=1' entry is still in /etc/default/limine (custom format): remove it by hand"
-    else
-      limine-update >/dev/null 2>&1 && ok "removed maxcpus=1 from Limine and regenerated the boot entries" || warn "limine-update failed: run it by hand"
-      REMOVED_KOPT=1
-    fi
-  fi
-  rm -f /var/lib/bc250-7c.limine-added
-fi
-
 echo
 ok "Uninstalled."
 if grep -qw 'maxcpus=1' /proc/cmdline && (( ! REMOVED_KOPT )); then
   echo
   warn "${Bd}'maxcpus=1' is still on your kernel command line.${R}"
-  echo "       Remove it from your bootloader config (grubby / rpm-ostree kargs / grub / limine),"
+  echo "       Remove it from your bootloader config (rpm-ostree kargs / grubby / grub / limine),"
   echo "       otherwise the next boot will run on ONE CPU only."
 fi
 echo

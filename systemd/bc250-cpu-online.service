@@ -12,7 +12,7 @@ ConditionKernelCommandLine=!bc250.cpuonline=0
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/bc250-cpu-online
+ExecStart=/bin/bash /usr/local/sbin/bc250-cpu-online
 ExecStartPost=/usr/bin/python3 -I /usr/local/lib/bc250-7c/bc250-7c confirm
 StandardOutput=journal
 StandardError=journal
