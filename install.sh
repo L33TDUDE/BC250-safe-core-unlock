@@ -127,7 +127,12 @@ install -m 0755 "$HERE/bin/bc250-7c" "$LIB/bc250-7c"; ln -sf "$LIB/bc250-7c" /us
 python3 -I "$LIB/bc250-7c" record >/dev/null || die "could not save the factory core mask"; ok "factory core mask saved"
 PK=""; for c in $EXTRAS; do PK="$PK $((2*c)) $((2*c+1))"; done; PK=${PK# }
 [ -f /etc/bc250-cpu-online.conf ] && cp -n /etc/bc250-cpu-online.conf /etc/bc250-cpu-online.conf.bak.bc250-7c
-echo "PARKED_APICS=\"$PK\"" > /etc/bc250-cpu-online.conf; ok "test mode: extra CPU cores parked until they pass"
+TESTED=1; for c in $EXTRAS; do [ -f "/var/lib/bc250-7c/test/core$c.result" ] || TESTED=0; done
+if [ "$TESTED" = 1 ] && grep -q '^PARKED_APICS=' /etc/bc250-cpu-online.conf 2>/dev/null; then
+  ok "update: your test results and core settings are kept"
+else
+  echo "PARKED_APICS=\"$PK\"" > /etc/bc250-cpu-online.conf; ok "test mode: extra CPU cores parked until they pass"
+fi
 install -m 0644 "$HERE/systemd/bc250-7c-unlock.service" /etc/systemd/system/
 install -m 0644 "$HERE/systemd/bc250-cpu-online.service" /etc/systemd/system/
 systemctl daemon-reload

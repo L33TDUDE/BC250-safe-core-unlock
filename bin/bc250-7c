@@ -6,6 +6,7 @@ Subcommands (run as root):
   status                 show mask, parked cores, test results
   run                    (boot service) write core mask 0xFF once per cold boot, then warm-reboot
   confirm                (boot service) clear the attempt marker after a good 0xFF boot
+  reset                  clear a stuck attempt marker (after the unlock gave up)
   autotest [SECONDS]     test the fused-off extra cores (3 and 7 on most boards) one at a time; resumable after hangs
   autotest --all [SECONDS]   also test the factory-enabled cores 1-7, so a bad stock core can be parked too
   finalize               turn test results into PARKED_APICS in /etc/bc250-cpu-online.conf
@@ -26,7 +27,8 @@ MASK_REG = 0x5A870
 CONF = "/etc/bc250-cpu-online.conf"
 FACTORY = STATE + "/factory-mask"    # core mask as shipped (the register reads 0xFF after an unlock)
 SCOPE = STATE + "/test-all"          # present = "autotest --all": the factory-enabled cores 1-7 are tested too
-VERSION = "1.1"
+VERSION = "1.1.1"
+MAX_TRIES = 3                        # unlock attempts per cold boot cycle before giving up
 
 
 def log(msg):
@@ -154,6 +156,25 @@ def covered(cores, pk):
     return pk is not None and all(str(a) in pk for a in apics(cores))
 
 
+def attempt():
+    """Read the attempt marker: (tries, stage) or None. stage 'written' = mask written, unlocked boot not
+    reached yet; 'booted-ff' = the unlocked (0xFF) boot started but never confirmed. v1.0 markers = 1 try."""
+    try:
+        txt = open(MARK).read()
+    except OSError:
+        return None
+    kv_ = dict(l.split("=", 1) for l in txt.split() if "=" in l)
+    try:
+        tries = int(kv_.get("tries", "1"))
+    except ValueError:
+        tries = 1
+    return tries, kv_.get("stage", "written")
+
+
+def set_attempt(tries, stage):
+    write_file_sync(MARK, "tries=%d\nstage=%s\n" % (tries, stage))
+
+
 def active(unit):
     return subprocess.call(["systemctl", "is-active", "--quiet", unit]) == 0
 
@@ -203,6 +224,9 @@ def next_step(m, f, ex, pk):
     """(kind, text) telling the user exactly what to do now."""
     if f is None or not ex:
         return "warn", "Install first:  sudo ./install.sh"
+    at = attempt()
+    if at and m != 0xFF and (at[1] == "booted-ff" or at[0] >= MAX_TRIES):
+        return "warn", "The unlock stopped after a hang. Check  journalctl -b -1  if you like, then:  sudo bc250-7c reset"
     if os.path.exists(STATE + "/no-good-extra-core"):
         return "info", "Both extra CPU cores are defective. Nothing more to do: running on the 6 stock CPU cores."
     tc = tested_cores()
@@ -242,7 +266,13 @@ def cmd_status():
         names = sorted(set(int(a) // 2 for a in pk))
         kv("CPU cores kept switched off", ", ".join("core %d (cpu%d, cpu%d)" % (c, 2 * c, 2 * c + 1) for c in names) or "none")
     kv("Kernel safety option", ("on  (maxcpus=1)" if "maxcpus=1" in cmdline() else RD + "OFF: maxcpus=1 missing, unlock will refuse" + RS))
-    kv("Unlock attempt pending", ("YES: last attempt unfinished, no auto-retry" if os.path.exists(MARK) else "no"))
+    at = attempt()
+    if at is None:
+        kv("Unlock attempt pending", "no")
+    elif at[1] == "booted-ff":
+        kv("Unlock attempt pending", RD + "YES: the unlocked boot hung, no auto-retry (see Next step)" + RS)
+    else:
+        kv("Unlock attempt pending", "attempt %d of %d did not finish%s" % (at[0], MAX_TRIES, ", will retry on next boot" if at[0] < MAX_TRIES else ", gave up"))
     if ex:
         print("\n  %s:" % ("Tested CPU cores (extra and stock)" if all_scope() else "Extra CPU cores"))
         for c in tc:
@@ -256,13 +286,26 @@ def cmd_run():
     if "bc250.7c=off" in cmdline() or os.path.exists("/etc/bc250-7c.disable"):
         log("disabled by kill switch"); return 0
     m = read_mask()
+    at = attempt()
     if m == 0xFF:
-        log("mask already 0xFF; nothing to do"); return 0
+        if at and at[1] != "booted-ff":
+            set_attempt(at[0], "booted-ff")      # the unlocked boot has started; confirm clears this
+            log("unlocked boot reached (attempt %d); waiting for the CPUs to come up" % at[0])
+        else:
+            log("mask already 0xFF; nothing to do")
+        return 0
     f = factory_mask()
     if f is None or m != f or not extra_cores():
         log("mask 0x%02X is not the recorded factory mask (%s); not touching it" % (m, f if f is None else "0x%02X" % f)); return 0
-    if os.path.exists(MARK):
-        log("previous attempt did not complete (marker %s); NOT retrying. Remove it to retry." % MARK); return 0
+    tries = 1
+    if at:
+        if at[1] == "booted-ff":
+            log("the last unlocked boot started but never finished: NOT retrying. "
+                "Check  journalctl -b -1, then:  sudo bc250-7c reset"); return 0
+        if at[0] >= MAX_TRIES:
+            log("the unlock reboot hung %d times in a row: giving up. To try again:  sudo bc250-7c reset" % at[0]); return 0
+        tries = at[0] + 1
+        log("last attempt hung during the reboot, before the unlocked boot started; retrying (attempt %d of %d)" % (tries, MAX_TRIES))
     if os.path.exists(STATE + "/no-good-extra-core"):
         log("both extra cores failed testing; staying on 6 cores"); return 0
     if "maxcpus=1" not in cmdline():
@@ -274,7 +317,7 @@ def cmd_run():
     for u in ("cyan-skillfish-governor-smu.service", "bc250-smu-oc.service"):
         if active(u):
             log("REFUSING: %s is active (shares the SMU mailbox)" % u); return 1
-    write_file_sync(MARK, "attempt\n")
+    set_attempt(tries, "written")
     log("mask 0x77 -> writing 0xFF")
     cmd = ["/usr/bin/python3", "-I", UPSTREAM] + ([] if f == 0x77 else ["-f"])   # -f: upstream only knows 0x77
     r = subprocess.run(cmd)
@@ -285,7 +328,17 @@ def cmd_run():
         except OSError: pass
         return 1
     os.sync()
-    log("mask is 0xFF; warm-rebooting to apply")
+    # Don't reboot while udev is still loading drivers: a reboot in the middle of driver probing can
+    # hang some boards (that was the "freezes after the first reboot" bug). Wait for it to settle.
+    log("mask is 0xFF; waiting for device setup to finish before the reboot")
+    t0 = time.monotonic()
+    try:
+        subprocess.run(["udevadm", "settle", "--timeout=30"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=40)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    time.sleep(2)
+    os.sync()
+    log("devices settled after %.1f s; warm-rebooting to apply" % (time.monotonic() - t0))
     subprocess.call(["systemctl", "--no-block", "reboot"])
     return 0
 
@@ -294,6 +347,19 @@ def cmd_confirm():
     if read_mask() == 0xFF and os.path.exists(MARK):
         os.unlink(MARK)
         log("0xFF boot completed; attempt marker cleared")
+    return 0
+
+
+def cmd_reset():
+    """Clear a stuck attempt marker so the next boot tries the unlock again."""
+    need_root()
+    at = attempt()
+    if at is None:
+        say("ok", "No unlock attempt is pending. Nothing to reset."); return 0
+    os.unlink(MARK)
+    say("ok", "Cleared the unfinished unlock attempt (%d tries, last stage: %s)." % at)
+    say("info", "The next boot unlocks again. A cold boot shows two boots in a row.")
+    ask_reboot()
     return 0
 
 
@@ -585,7 +651,8 @@ if __name__ == "__main__":
               "  autotest        test the fused-off CPU cores one at a time (default 600 s each)\n"
               "  autotest --all  also test the factory-enabled cores 1-7, to park a bad stock core\n"
               "  finalize        apply the test results, then reboot\n"
-              "  retest          forget results and test again (all cores, or: retest 3, retest --all)" % VERSION)
+              "  retest          forget results and test again (all cores, or: retest 3, retest --all)\n"
+              "  reset           clear a stuck unlock attempt so the next boot tries again" % VERSION)
         sys.exit(0)
     if c in ("-V", "--version", "version"):
         print("bc250-7c " + VERSION); sys.exit(0)
@@ -597,6 +664,8 @@ if __name__ == "__main__":
         sys.exit(cmd_autotest(int(nums[0]) if nums else 600, "--all" in rest))
     if c == "retest":
         sys.exit(cmd_retest(sys.argv[2] if len(sys.argv) > 2 else None))
+    if c == "reset":
+        sys.exit(cmd_reset())
     if c == "extras":                      # machine-readable, for install.sh
         e = extra_cores(); print(" ".join(map(str, e))); sys.exit(0 if e else 1)
     if c in ("detect", "record"):

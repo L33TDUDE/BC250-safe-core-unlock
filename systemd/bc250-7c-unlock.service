@@ -9,7 +9,7 @@ ConditionPathExists=!/etc/bc250-7c.disable
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 -I /usr/local/lib/bc250-7c/bc250-7c run
-TimeoutStartSec=30
+TimeoutStartSec=90
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=bc250-7c

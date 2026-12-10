@@ -66,7 +66,7 @@ re-applies itself on every cold boot, with a clear dashboard that always tells y
 - **Live test panel** with a progress bar, per-thread load, temperature and hardware-error counter.
 - **Plain-English status** that always ends with the exact next command to run.
 - **Resumable test**: if a bad core freezes the machine, just power-cycle and run the test again. The tool remembers and marks that core bad.
-- **Fail-safe boot unit**: runs only when it is safe, never loops, never retries a failed attempt on its own.
+- **Fail-safe boot unit**: runs only when it is safe and never loops. If the unlock reboot hangs it retries at most 3 times, then stops.
 - **Works with other factory layouts**: it reads which cores are fused off on *your* board instead of assuming.
 - **Clean uninstall** that puts everything back.
 
@@ -170,6 +170,7 @@ That is it. From now on it unlocks again on every cold boot, by itself.
 | `sudo bc250-7c autotest --all` | Also test the 6 factory cores, so a bad one can be switched off too ([details](#bonus-test-the-factory-cores-too-v11)) |
 | `sudo bc250-7c finalize` | Apply the test results, then reboot |
 | `sudo bc250-7c retest [core]` | Forget results and test again (all cores, or one: `retest 3`; `retest --all` includes the stock cores) |
+| `sudo bc250-7c reset` | Clear a stuck unlock attempt so the next boot tries again |
 | `sudo bc250-7c detect` | Show your board's factory layout and which cores are fused off |
 | `sudo bc250-7c help` | Short help (`--version` shows the version) |
 
@@ -210,6 +211,21 @@ sudo bc250-7c finalize           # switch off whatever failed, then reboot
 
 That is the expected result for a bad core. Power off at the **PSU** for at least 60 seconds (the unlock only
 resets after a full power loss), power on, and run `sudo bc250-7c autotest` again. The tool marks the core that froze as BAD.
+</details>
+
+<details>
+<summary><b>It froze on the automatic reboot and came back with 6 cores</b></summary>
+
+Fixed in v1.1.1. Older versions rebooted while the system was still loading drivers, which can hang some boards,
+and then refused to try again ("previous attempt did not complete ... NOT retrying"). Update, then:
+
+```bash
+cd BC250-safe-core-unlock && git pull && sudo ./install.sh
+sudo bc250-7c reset      # clears the stuck attempt and offers a reboot
+```
+
+v1.1.1 waits for the drivers to finish loading before the reboot, and retries up to 3 times if a reboot still hangs.
+If `status` says the *unlocked* boot hung, check `journalctl -b -1` before running `reset`.
 </details>
 
 <details>
@@ -356,7 +372,8 @@ at a time, in order, and checks each APIC ID.
 |---|---|
 | Acts only if the live mask equals the **recorded factory mask** | touching a mask it does not understand |
 | Requires `maxcpus=1` and a parked-core config | a bad core being onlined at boot |
-| **Attempt marker** written and synced *before* the write, cleared only after a successful `0xFF` boot | boot loops. A leftover marker means "last attempt unfinished", so it does nothing until you remove it |
+| **Attempt marker** written and synced *before* the write, cleared only after a successful `0xFF` boot | boot loops. If the reboot hung *before* the unlocked boot started, it retries (max 3 tries). If the unlocked boot itself started and never finished, it stops until you run `sudo bc250-7c reset` |
+| Waits for device setup (`udevadm settle`) before the unlock reboot | a reboot in the middle of driver loading, which can hang some boards |
 | Verifies the mask after the write; if wrong, **no reboot** | rebooting on a failed write |
 | Pinned **SHA-256** of the upstream unlock script, checked at install and every run | a changed or tampered script running as root |
 | Refuses if the GPU governor / OC services are already running | two programs talking to the SMU mailbox at once |
