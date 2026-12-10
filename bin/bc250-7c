@@ -27,7 +27,7 @@ MASK_REG = 0x5A870
 CONF = "/etc/bc250-cpu-online.conf"
 FACTORY = STATE + "/factory-mask"    # core mask as shipped (the register reads 0xFF after an unlock)
 SCOPE = STATE + "/test-all"          # present = "autotest --all": the factory-enabled cores 1-7 are tested too
-VERSION = "1.1.1"
+VERSION = "1.1.2"
 MAX_TRIES = 3                        # unlock attempts per cold boot cycle before giving up
 
 
@@ -98,6 +98,89 @@ def parked():
     except OSError:
         pass
     return None
+
+
+# ---------------------------------------------------------------- boot entry check (maxcpus=1)
+LIMINE_DEFAULT = "/etc/default/limine"
+
+
+def limine_conf():
+    """Path of the generated limine.conf, or None."""
+    esp = []
+    try:
+        for line in open(LIMINE_DEFAULT):
+            m = re.match(r'\s*ESP_PATH\s*=\s*"?([^"#\s]+)', line)
+            if m: esp.append(m.group(1))
+    except OSError:
+        return None
+    for base in esp + ["/boot", "/efi", "/boot/efi"]:
+        for sub in ("limine.conf", "limine/limine.conf", "EFI/limine/limine.conf", "EFI/BOOT/limine.conf"):
+            f = os.path.join(base, sub)
+            if os.path.isfile(f): return f
+    return None
+
+
+def limine_entries(path):
+    """[(name, kernel_version, cmdline, is_snapshot)] for every boot entry in limine.conf."""
+    out, stack, cur = [], [], None
+    for raw in open(path, errors="replace"):
+        line = raw.strip()
+        if line.startswith("/"):
+            depth = len(line) - len(line.lstrip("/"))
+            name = line.lstrip("/").lstrip("+").strip()
+            stack = stack[:depth - 1] + [name]
+            cur = {"name": name, "ver": None, "cmd": None, "snap": any("snapshot" in n.lower() for n in stack[:-1])}
+            out.append(cur)
+        elif cur is not None:
+            m = re.match(r"comment:\s*Kernel version:\s*(\S+)", line)
+            if m: cur["ver"] = m.group(1)
+            m = re.match(r"(kernel_)?cmdline:\s*(.*)", line)
+            if m: cur["cmd"] = m.group(2)
+    return [(e["name"], e["ver"], e["cmd"] or "", e["snap"]) for e in out if e["cmd"] is not None]
+
+
+def boot_diag():
+    """Why maxcpus=1 is (not) active. Returns (ok, message, fix) where fix is 'limine-update' or None."""
+    if "maxcpus=1" in cmdline():
+        return True, "maxcpus=1 is active", None
+    if not os.path.exists(LIMINE_DEFAULT):
+        return False, "maxcpus=1 is missing. Add it to your bootloader's kernel options, then reboot.", None
+    if not any(re.match(r"\s*KERNEL_CMDLINE\[.*maxcpus=1", l) for l in open(LIMINE_DEFAULT)):
+        return False, "maxcpus=1 is not in %s. Run the installer again:  sudo ./install.sh" % LIMINE_DEFAULT, None
+    conf = limine_conf()
+    if conf is None:
+        return False, "maxcpus=1 is in %s but limine.conf wasn't found. Run  sudo limine-update  and reboot." % LIMINE_DEFAULT, "limine-update"
+    try:
+        ents = limine_entries(conf)
+    except OSError:
+        return False, "can't read %s (run as root)." % conf, None
+    ver = os.uname().release
+    mine = [e for e in ents if e[1] == ver and not e[3]]
+    if not mine or not all("maxcpus=1" in e[2].split() for e in mine):
+        return False, ("The boot menu was not updated: %s has no maxcpus=1 for kernel %s. "
+                       "Fix: run  sudo limine-update  then reboot." % (conf, ver)), "limine-update"
+    bc = [e[0] for e in ents if not e[3] and "bc250" in e[0] and "maxcpus=1" in e[2].split()]
+    target = bc[0] if bc else mine[0][0]
+    if bc and "bc250" not in ver:
+        why = "a different kernel (%s)" % ver
+    else:
+        why = "a snapshot entry" if any(e[1] == ver and e[3] for e in ents) else "an older or different entry"
+    return False, ("The boot menu is correct, but this boot used %s without maxcpus=1 (Limine can remember the last "
+                   "choice). Reboot and pick the top '%s' entry, not a snapshot." % (why, target)), None
+
+
+def fix_boot():
+    """Run limine-update and re-check the generated entries. Returns True if they now have maxcpus=1."""
+    if subprocess.call(["limine-update"], stdout=subprocess.DEVNULL) != 0:
+        say("bad", "limine-update failed. Run it yourself to see the error:  sudo limine-update"); return False
+    conf = limine_conf()
+    ver = os.uname().release
+    good = conf and any(e[1] == ver and not e[3] and "maxcpus=1" in e[2].split() for e in limine_entries(conf))
+    if good:
+        say("ok", "Boot menu updated: the %s entry now has maxcpus=1." % ver)
+    else:
+        say("bad", "limine-update ran, but the boot entry still has no maxcpus=1. Check %s." % (conf or "your limine.conf"))
+    return bool(good)
 
 
 def write_file_sync(path, text):
@@ -266,6 +349,7 @@ def cmd_status():
         names = sorted(set(int(a) // 2 for a in pk))
         kv("CPU cores kept switched off", ", ".join("core %d (cpu%d, cpu%d)" % (c, 2 * c, 2 * c + 1) for c in names) or "none")
     kv("Kernel safety option", ("on  (maxcpus=1)" if "maxcpus=1" in cmdline() else RD + "OFF: maxcpus=1 missing, unlock will refuse" + RS))
+    bok, bmsg, bfix = boot_diag()
     at = attempt()
     if at is None:
         kv("Unlock attempt pending", "no")
@@ -277,6 +361,14 @@ def cmd_status():
         print("\n  %s:" % ("Tested CPU cores (extra and stock)" if all_scope() else "Extra CPU cores"))
         for c in tc:
             print(core_line(c))
+    if not bok and f is not None:
+        print(); say("bad", BD + "Why maxcpus=1 is missing:" + RS + " " + bmsg)
+        if bfix == "limine-update" and sys.stdin.isatty() and sys.stdout.isatty():
+            try: a = input("  %s Fix it now (runs limine-update)? [Y/n] " % (TAGS["run"] + RS)).strip().lower()
+            except EOFError: a = "n"
+            if a in ("", "y", "yes") and fix_boot():
+                ask_reboot()
+        print(); return 0
     k, t = next_step(m, f, ex, pk)
     print(); say(k, BD + "Next step:" + RS + " " + t); print()
     return 0
@@ -309,7 +401,7 @@ def cmd_run():
     if os.path.exists(STATE + "/no-good-extra-core"):
         log("both extra cores failed testing; staying on 6 cores"); return 0
     if "maxcpus=1" not in cmdline():
-        log("REFUSING: kernel not booted with maxcpus=1"); return 1
+        log("REFUSING: kernel not booted with maxcpus=1. " + boot_diag()[1]); return 1
     if parked() is None:
         log("REFUSING: PARKED_APICS not set in %s (run the installer / finalize)" % CONF); return 1
     if hashlib.sha256(open(UPSTREAM, "rb").read()).hexdigest() != UPSTREAM_SHA256:
@@ -666,6 +758,11 @@ if __name__ == "__main__":
         sys.exit(cmd_retest(sys.argv[2] if len(sys.argv) > 2 else None))
     if c == "reset":
         sys.exit(cmd_reset())
+    if c == "bootcheck":                   # used by install.sh: exit 0 if the boot menu has maxcpus=1
+        need_root()
+        conf = limine_conf(); ver = os.uname().release
+        okk = conf and any(e[1] == ver and not e[3] and "maxcpus=1" in e[2].split() for e in limine_entries(conf))
+        print(boot_diag()[1] if not okk else "boot menu entry for %s has maxcpus=1" % ver); sys.exit(0 if okk else 1)
     if c == "extras":                      # machine-readable, for install.sh
         e = extra_cores(); print(" ".join(map(str, e))); sys.exit(0 if e else 1)
     if c in ("detect", "record"):

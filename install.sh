@@ -109,7 +109,9 @@ else
         echo 'KERNEL_CMDLINE[default]+=" maxcpus=1"   # added by bc250-7c' >> /etc/default/limine
         touch /var/lib/bc250-7c.limine-added 2>/dev/null; }
       limine-update >/dev/null || die "limine-update failed"
-      ok "added to Limine (backup: /etc/default/limine.bak.bc250-7c)"; NEEDREBOOT=1 ;;
+      ok "added to Limine (backup: /etc/default/limine.bak.bc250-7c)"; NEEDREBOOT=1
+      if BC=$(python3 -I "$HERE/bin/bc250-7c" bootcheck 2>&1); then ok "$BC"
+      else warn "$BC"; warn "Fix that before rebooting, or the unlock will refuse (sudo bc250-7c status explains it)."; fi ;;
     *) die "Add 'maxcpus=1' to your kernel command line (grubby / rpm-ostree kargs / grub config), reboot, then run this again." ;;
   esac
 fi
@@ -144,6 +146,7 @@ step "Done. Here is what happens next"
 cat <<TXT
 
   ${Bd}1. Reboot${R}$([ "$NEEDREBOOT" = 1 ] && echo " (needed: the kernel option was just added)")
+     In the Limine menu, boot the top linux-cachyos-bc250 entry (not a snapshot).
      On a cold boot you will see TWO boots in a row. That is the unlock,
      it is normal and takes about 30 seconds extra.
 

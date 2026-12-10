@@ -236,6 +236,19 @@ board restarts once by itself (about 30 s). Warm reboots do not repeat it.
 </details>
 
 <details>
+<summary><b>Status says "maxcpus=1 missing, unlock will refuse"</b></summary>
+
+Run `sudo bc250-7c status`. Since v1.1.2 it tells you which of these it is, and offers to fix the first one:
+
+- **The boot menu wasn't regenerated.** `/etc/default/limine` is only a template. Run `sudo limine-update`, then reboot.
+- **You booted a different entry.** Snapshot entries and other kernels don't get the option, and Limine can remember
+  your last choice. Reboot and pick the top `linux-cachyos-bc250` entry.
+- **The option isn't in `/etc/default/limine`.** Run `sudo ./install.sh` again.
+
+Check after booting: `grep -c maxcpus=1 /proc/cmdline` should print `1`.
+</details>
+
+<details>
 <summary><b>I only see 1 CPU (<code>nproc</code> says 1)</b></summary>
 
 The kernel option `maxcpus=1` is set but the boot service that switches the CPUs on is not running. Common
