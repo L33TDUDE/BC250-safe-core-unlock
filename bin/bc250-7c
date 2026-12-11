@@ -41,7 +41,7 @@ MASK_REG = 0x5A870
 CONF = "/etc/bc250-cpu-online.conf"
 FACTORY = STATE + "/factory-mask"    # core mask as shipped (the register reads 0xFF after an unlock)
 SCOPE = STATE + "/test-all"          # present = "autotest --all": the factory-enabled cores 1-7 are tested too
-VERSION = "1.3"
+VERSION = "1.4"
 CORE0_OPTIN = "/etc/bc250-7c.allow-core0"   # opt-in for boards with core 0 fused off (it becomes the boot core)
 NO_UNLOCK = STATE + "/no-good-extra-core"   # testing showed the unlock can't help: the boot unit does nothing
 MAX_TRIES = 3                        # unlock attempts per cold boot cycle before giving up
@@ -628,6 +628,7 @@ def cmd_detect(record=False):
 def core_line(c):
     r = result(c)
     if r == "good": word, col, desc = "GOOD", G, "passed the stress test, safe to use"
+    elif r == "bad" and os.path.exists("%s/core%d.manual" % (TESTDIR, c)): word, col, desc = "OFF", Y_, "switched off by hand (sudo bc250-7c park)"
     elif r == "bad": word, col, desc = "BAD", RD, "failed or hung, kept switched off"
     elif os.path.exists("%s/core%d.testing" % (TESTDIR, c)):
         word, col, desc = "FROZE", Y_, "froze the machine last time (will be marked BAD)"
@@ -666,7 +667,11 @@ def next_step(m, f, ex, pk):
         frozen = [c for c in untested if os.path.exists("%s/core%d.testing" % (TESTDIR, c))]
         extra = ("  (core %s froze the machine, so it is marked BAD first)" % ", ".join(map(str, frozen))) if frozen else ""
         return "run", ("Test the CPU cores:  sudo bc250-7c autotest" if all_scope() else "Test the extra CPU cores:  sudo bc250-7c autotest") + extra
-    bad = apics(c for c in tc if result(c) != "good")
+    bad = apics(plan())
+    if combo_pending():
+        if pk is not None and sorted(map(int, pk)) == bad and m == 0xFF:
+            return "ok", ("All set. Optional (v1.4): check all the good cores together under full load:  sudo bc250-7c autotest")
+        return "run", "Next: the combination test, all the good cores together under load:  sudo bc250-7c autotest"
     if pk is None or sorted(map(int, pk)) != bad:
         return "run", "Apply the results:  sudo bc250-7c finalize   (then reboot)"
     if m != 0xFF:
@@ -707,6 +712,16 @@ def cmd_status():
         print("\n  %s:" % ("Tested CPU cores (extra and stock)" if all_scope() else "Extra CPU cores"))
         for c in tc:
             print(core_line(c))
+        cands = combo_candidates()
+        if cands:
+            print("\n  Combination test (all good cores together, under load):")
+            shown = 0
+            for cores in cands:
+                r = combo_result(cores)
+                if r is None and shown: break
+                word, col = {"good": ("PASSED", G), "bad": ("FAILED", RD)}.get(r, ("NOT RUN YET", DM))
+                print("    %s  %s%s%s" % (combo_label(cores).ljust(34), col, word, RS)); shown += 1
+                if r != "bad": break
     if not bok and f is not None:
         print(); say("bad", BD + "Why maxcpus=1 is missing:" + RS + " " + bmsg)
         if bfix and sys.stdin.isatty() and sys.stdout.isatty():
@@ -962,6 +977,200 @@ def test_one(core, secs, idx, total):
     return ok
 
 
+# ---------------------------------------------------------------- combination test (all good cores together)
+# Each core is first tested on its own. Some boards pass every solo test but still lock up with all cores on
+# (combined load: power, clocks). This runs every core that passed together, and if that fails, the same set with
+# one extra core switched off, so such a board can still get 7 cores instead of 6.
+
+def combo_name(cores):
+    return "on-" + "-".join(map(str, sorted(cores)))
+
+
+def combo_file(cores, suffix):
+    return "%s/combo-%s.%s" % (TESTDIR, combo_name(cores)[3:], suffix)
+
+
+def combo_result(cores):
+    p = combo_file(cores, "result")
+    return open(p).read().strip() if os.path.exists(p) else None
+
+
+def clear_combos():
+    for f in glob.glob(TESTDIR + "/combo-*"):
+        try: os.unlink(f)
+        except OSError: pass
+
+
+def combo_candidates():
+    """Core sets to try, in order: every tested core that passed, together; then, if there are two good extra cores,
+    the same set without one of them (the highest first). [] = nothing to try (tests unfinished, or no good extra core)."""
+    tc = tested_cores(); ex = extra_cores()
+    if not tc or any(result(c) is None for c in tc):
+        return []
+    if 0 in ex and result(0) != "good":
+        return []
+    good = [c for c in tc if result(c) == "good"]
+    ex_good = [c for c in ex if c in good]
+    if not ex_good:
+        return []
+    cands = [good]
+    if len(ex_good) > 1:
+        for c in sorted((c for c in ex_good if c != 0), reverse=True):   # core 0 can't be dropped (boot core)
+            cands.append([x for x in good if x != c])
+    return cands
+
+
+def combo_choice():
+    """What the combination test settled on: the core set that passed, [] if every set failed, None if unfinished."""
+    cands = combo_candidates()
+    if not cands:
+        return None
+    for cores in cands:
+        r = combo_result(cores)
+        if r == "good": return cores
+        if r is None: return None
+    return []
+
+
+def combo_pending():
+    return bool(combo_candidates()) and combo_choice() is None
+
+
+def combo_label(cores):
+    off = [c for c in tested_cores() if c not in cores]
+    return "%d cores together%s" % (8 - len(off), (" (core %s off)" % ", ".join(map(str, off))) if off else "")
+
+
+def plan():
+    """Cores to keep switched off: per-core failures, plus the extra core(s) the combination test had to drop."""
+    tc = tested_cores()
+    bad = {c for c in tc if result(c) != "good"}
+    ch = combo_choice()
+    if ch == []:                                  # no set with an extra core held up: every extra core stays off
+        bad |= set(extra_cores())
+    elif ch:
+        bad |= {c for c in tc if c not in ch}
+    return sorted(bad)
+
+
+def run_all_stress(label, secs, before):
+    sb, drop = stress_cmd()
+    proc = subprocess.Popen([sb, "--cpu", "0", "--cpu-method", "all", "--verify", "-t", "%ds" % secs, "--metrics-brief"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/", **drop)
+    t0 = time.monotonic(); last_err = 0; errs = 0; peak = 0.0
+    while proc.poll() is None:
+        time.sleep(1)
+        el = int(time.monotonic() - t0)
+        if el - last_err >= 5:
+            errs = mce_count() - before; last_err = el
+        tc = temp_c(); peak = max(peak, tc or 0)
+        pct = 100 * min(el, secs) // secs
+        if TTY:
+            n = int(34 * min(el, secs) / secs)
+            sys.stdout.write("\r   %s[%s] %3d%%%s  %02d:%02d / %02d:%02d   temp %s (peak %.0fC)   hw errors %s%d%s\033[K" % (
+                WH, "#" * n + "-" * (34 - n), pct, RS, el // 60, el % 60, secs // 60, secs % 60,
+                "%.0fC" % tc if tc is not None else "n/a", peak, RD if errs else G, errs, RS))
+            sys.stdout.flush()
+        elif el % 10 == 0:
+            log("%s: %3d%%  %ds/%ds  temp %s  hw errors %d" % (label, pct, el, secs, "%.0fC" % tc if tc is not None else "n/a", errs))
+    if TTY: print()
+    return proc.returncode
+
+
+def test_combo(cores, secs, idx, total):
+    """Switch on every thread of these cores, load ALL online CPUs, switch them off again. True/False, None = abort."""
+    label = combo_label(cores)
+    th = apics(cores)
+    for u in ("scx_loader.service", "scx.service"):
+        if active(u):
+            say("info", "Pausing %s during the test (it is restarted on reboot)" % u); subprocess.call(["systemctl", "stop", u])
+    before = mce_count()
+    write_file_sync(combo_file(cores, "testing"), "testing\n")
+    os.sync(); time.sleep(2)
+    print()
+    say("run", BD + "Combination test %d of %d: %s" % (idx, total, label) + RS)
+    say("info", "Every core here passed on its own; now they all run at once. %sA freeze means this set isn't stable:%s" % (BD, RS))
+    say("info", "power off at the PSU for 60 s, boot, run  sudo bc250-7c autotest  again: it moves on to the next set.")
+    time.sleep(2)
+    for c in th:
+        set_online(c, True)
+        if apicid_of(c) != c:
+            say("bad", "cpu%d reports APIC %s, expected %d: this board is mapped differently. Test aborted." % (c, apicid_of(c), c))
+            for x in th: set_online(x, False)
+            return None
+    rc = run_all_stress(label, secs, before)
+    write_file_sync(combo_file(cores, "stage"), "stress-done rc=%d\n" % rc)
+    subprocess.call(["journalctl", "--sync"])
+    for c in reversed(th):
+        set_online(c, False)
+    new = mce_count() - before
+    ok = rc == 0 and new == 0
+    write_file_sync(combo_file(cores, "result"), "good\n" if ok else "bad\n")
+    for sfx in ("testing", "stage"):
+        try: os.unlink(combo_file(cores, sfx))
+        except OSError: pass
+    if ok:
+        say("ok", "%s PASSED: %ds of verified load on every CPU, 0 hardware errors." % (label, secs))
+    else:
+        say("bad", "%s FAILED: stress exit code %d, %d hardware error(s)." % (label, rc, new))
+    return ok
+
+
+def stress_ready():
+    if not stress_bin():
+        say("bad", "stress-ng is needed to test the CPU cores, and it isn't installed.")
+        say("info", "Install it:  " + stress_hint()); return False
+    if not stress_works():                    # would otherwise fail every core and mark them BAD
+        say("bad", "stress-ng was found (%s) but doesn't start. A copy outside the system folders runs as the user"
+            " 'nobody', so it must be readable by everyone." % stress_bin())
+        say("info", "Fix the permissions, or install the distro's stress-ng package."); return False
+    return True
+
+
+def combo_phase(secs):
+    cands = combo_candidates()
+    for cores in cands:                       # a leftover .testing marker means the box froze on that set
+        if os.path.exists(combo_file(cores, "testing")) and not combo_result(cores):
+            say("bad", "%s froze the machine last time. Marked as failed; trying the next set." % combo_label(cores))
+            write_file_sync(combo_file(cores, "result"), "bad\n")
+            for sfx in ("testing", "stage"):
+                try: os.unlink(combo_file(cores, sfx))
+                except OSError: pass
+    if combo_choice() is None:
+        tc = tested_cores(); pk = parked()
+        if not covered(tc, pk):
+            # After finalize the good cores come up at boot. Switch every tested core off at boot again, so the
+            # combination test starts from a stable machine (and a set that locks up at boot can't).
+            write_file_sync(CONF, 'PARKED_APICS="%s"\n' % " ".join(map(str, apics(tc))))
+            print()
+            say("ok", "Combination test set up: the tested cores stay off at boot until it is done.")
+            say("run", BD + "Reboot, then run:  sudo bc250-7c autotest" + RS)
+            ask_reboot(); return 0
+        m = read_mask()
+        if m != 0xFF:
+            say("warn", "The extra CPU cores aren't unlocked yet (core mask 0x%02X). Reboot, then run this again." % m); return 1
+        if "maxcpus=1" not in cmdline():
+            say("bad", "maxcpus=1 is missing:  sudo bc250-7c status  explains it."); return 1
+        if not stress_ready():
+            return 1
+        todo = [c for c in cands if combo_result(c) is None]
+        print(); say("info", BD + "Combination test" + RS + ": all the cores that passed, together, %d s per step." % secs)
+        if len(cands) > 1:
+            say("info", "If that isn't stable, it tries again with one extra core switched off.")
+        for i, cores in enumerate(todo, 1):
+            ok = test_combo(cores, secs, i, len(todo))
+            if ok is None: return 1
+            if ok: break
+    ch = combo_choice()
+    print()
+    if ch:
+        say("ok", "Combination test settled on: %s. Next:  sudo bc250-7c finalize" % combo_label(ch))
+    elif ch == []:
+        say("bad", "No set with an extra core was stable under full load. finalize keeps the extra cores off.")
+        say("info", "Lower CPU clocks or voltage can help with that; then try again:  sudo bc250-7c retest")
+    return cmd_status()
+
+
 def cmd_autotest(secs, want_all=False):
     need_root()
     os.makedirs(TESTDIR, exist_ok=True)
@@ -990,14 +1199,12 @@ def cmd_autotest(secs, want_all=False):
     if todo and subprocess.call(["pgrep", "-x", "steam"], stdout=subprocess.DEVNULL) == 0:
         say("warn", "Steam is running. Close games and Steam first: they load other cores and muddy the result.")
     if not todo:
+        if combo_candidates() and (combo_choice() is None):
+            say("ok", "Every CPU core has passed or failed on its own. Next: the combination test.")
+            return combo_phase(secs)
         say("ok", "Every CPU core in scope has been tested already."); return cmd_status()
-    if not stress_bin():
-        say("bad", "stress-ng is needed to test the CPU cores, and it isn't installed.")
-        say("info", "Install it:  " + stress_hint()); return 1
-    if not stress_works():                    # would otherwise fail every core and mark them BAD
-        say("bad", "stress-ng was found (%s) but doesn't start. A copy outside the system folders runs as the user"
-            " 'nobody', so it must be readable by everyone." % stress_bin())
-        say("info", "Fix the permissions, or install the distro's stress-ng package."); return 1
+    if not stress_ready():
+        return 1
     pk = parked()
     if 0 in ex and result(0) == "bad":
         say("bad", "Core 0 failed its test, so the unlock is off for good on this board. Nothing left to test.")
@@ -1028,7 +1235,10 @@ def cmd_autotest(secs, want_all=False):
             print(); say("bad", "Core 0 failed. It is the boot core after the unlock and can't be switched off,")
             say("bad", "so the unlock can't be used on this board. Next:  sudo bc250-7c finalize   (switches it off)")
             return 1
-    print(); say("ok", "Testing finished. Next:  sudo bc250-7c finalize"); return cmd_status()
+    print(); say("ok", "Each core has been tested on its own.")
+    if combo_candidates():
+        return combo_phase(secs)
+    say("ok", "Next:  sudo bc250-7c finalize"); return cmd_status()
 
 
 def ask_reboot():
@@ -1060,9 +1270,10 @@ def cmd_retest(arg):
     whole = arg in (None, "--all")
     cores = tc if whole else [int(arg)]
     for c in cores:
-        for suffix in ("result", "testing", "stage"):
+        for suffix in ("result", "testing", "stage", "manual"):
             try: os.unlink("%s/core%d.%s" % (TESTDIR, c, suffix))
             except OSError: pass
+    clear_combos()                            # any changed core result invalidates the combination test
     try: os.unlink(NO_UNLOCK)
     except OSError: pass
     park = apics(tc if whole else [c for c in tc if c in cores or result(c) != "good"])
@@ -1091,7 +1302,16 @@ def cmd_finalize():
     print()
     for c in tc:
         print(core_line(c))
-    bad = [c for c, v in res.items() if v != "good"]
+    if combo_pending():
+        say("warn", "The combination test (all good cores together) hasn't finished: run  sudo bc250-7c autotest  first")
+        say("warn", "if this board locks up with all its cores on. Applying the per-core results for now.")
+    ch = combo_choice()
+    if ch:
+        print("    %-25s  %s%s%s  passed the combination test" % ("all together", G, "OK".ljust(10), RS))
+    bad = plan() if not combo_pending() else [c for c, v in res.items() if v != "good"]
+    dropped = [c for c in bad if res.get(c) == "good"]
+    if dropped:
+        say("warn", "Core(s) %s passed alone, but the board wasn't stable with them on together, so they stay off." % ", ".join(map(str, dropped)))
     park = apics(bad)
     good = [c for c in ex if c not in bad]            # extra cores that passed
     write_file_sync(CONF, 'PARKED_APICS="%s"\n' % (" ".join(map(str, park)) if park else "none"))
@@ -1121,16 +1341,30 @@ def cmd_finalize():
     return 0
 
 
+def cmd_park(arg):
+    """Keep a tested core switched off by hand (e.g. the board is only stable without it), then finalize."""
+    need_root()
+    tc = tested_cores()
+    if arg is None or not arg.isdigit() or int(arg) not in tc:
+        say("bad", "Usage: sudo bc250-7c park CORE   (one of: %s)" % ", ".join(map(str, tc))); return 1
+    c = int(arg)
+    write_file_sync("%s/core%d.result" % (TESTDIR, c), "bad\n")
+    write_file_sync("%s/core%d.manual" % (TESTDIR, c), "parked by hand\n")
+    say("ok", "Core %d will stay switched off. Undo:  sudo bc250-7c retest %d" % (c, c))
+    return cmd_finalize()
+
+
 if __name__ == "__main__":
     c = sys.argv[1] if len(sys.argv) > 1 else "status"
     if c in ("-h", "--help", "help"):
         print("bc250-7c %s\nusage: bc250-7c [status | detect | autotest [--all] [SECONDS] | finalize | retest [CORE|--all]]\n"
               "  status          dashboard: what is on, what is tested, what to do next\n"
-              "  autotest        test the fused-off CPU cores one at a time (default 600 s each)\n"
+              "  autotest        test the fused-off CPU cores one at a time, then all good cores together (600 s each)\n"
               "  autotest --all  also test the factory-enabled cores 1-7, to park a bad stock core\n"
               "  finalize        apply the test results, then reboot\n"
               "  retest          forget results and test again (all cores, or: retest 3, retest --all)\n"
               "  reset           clear a stuck unlock attempt so the next boot tries again\n"
+              "  park CORE       keep a core switched off by hand (undo: retest CORE)\n"
               "  bootopt         kernel option maxcpus=1: check | add | remove (Limine, GRUB, rpm-ostree, grubby)" % VERSION)
         sys.exit(0)
     if c in ("-V", "--version", "version"):
@@ -1145,6 +1379,8 @@ if __name__ == "__main__":
         sys.exit(cmd_retest(sys.argv[2] if len(sys.argv) > 2 else None))
     if c == "reset":
         sys.exit(cmd_reset())
+    if c == "park":
+        sys.exit(cmd_park(sys.argv[2] if len(sys.argv) > 2 else None))
     if c == "bootcheck":                   # v1.1.2 name of "bootopt check"
         c, sys.argv[2:] = "bootopt", ["check"]
     if c == "bootopt":                     # kernel option maxcpus=1: add | remove | check | name (used by the installers)

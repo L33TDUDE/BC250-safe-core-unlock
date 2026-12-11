@@ -164,13 +164,20 @@ Use `600` for a more thorough test. The default is 600.
 Power off at the PSU for 60 seconds, boot, and run the **same command again**. The tool notices, marks that core
 bad, and carries on with the next one.
 
+Then, in the same run, comes the **combination test** (v1.4): every core that passed runs **together**, under full
+load, for the same time. Some boards pass every solo test but lock up with all 8 cores on (combined load: power,
+clocks). If that happens, it tries again with **one extra core switched off** (core 7 first, then core 3) and keeps
+the first set that holds, so such a board gets 7 cores instead of 6. A freeze here is handled the same way: PSU off
+60 s, boot, rerun `autotest`, and it moves on to the next set.
+
 ### Step 4: Apply the results
 
 ```bash
 sudo bc250-7c finalize
 ```
 
-This keeps every core that passed switched on and every bad one switched off. Answer **Y** to reboot.
+This keeps every core that passed (and the set that passed the combination test) switched on and everything else
+switched off. Answer **Y** to reboot.
 
 ### Step 5: Check it worked
 
@@ -194,6 +201,7 @@ That is it. From now on it unlocks again on every cold boot, by itself.
 | `sudo bc250-7c finalize` | Apply the test results, then reboot |
 | `sudo bc250-7c retest [core]` | Forget results and test again (all cores, or one: `retest 3`; `retest --all` includes the stock cores) |
 | `sudo bc250-7c reset` | Clear a stuck unlock attempt so the next boot tries again |
+| `sudo bc250-7c park 7` | Keep a core switched off by hand, then apply (undo: `retest 7`) |
 | `sudo bc250-7c detect` | Show your board's factory layout and which cores are fused off |
 | `sudo bc250-7c bootopt check` | Is `maxcpus=1` set for the next boot? (`bootopt add` / `bootopt remove` change it) |
 | `sudo bc250-7c help` | Short help (`--version` shows the version) |
@@ -262,6 +270,25 @@ What happens then:
 - Not yet tested on a real core-0 board. Reports welcome.
 
 ## Troubleshooting
+
+<details>
+<summary><b>Every core passed, but with all of them on it locks up at boot or soon after</b></summary>
+
+Each core passing on its own doesn't prove they all hold up **together**: with all 8 on, the board pulls a lot more
+current, and a CPU overclock or undervolt that is fine at 6 cores can fail at 8. Since v1.4, `autotest` checks
+exactly that with the **combination test** and falls back to 7 cores by itself.
+
+Already finalized on an older version? Update and run it:
+
+```bash
+cd BC250-safe-core-unlock && git pull && sudo ./install.sh
+sudo bc250-7c autotest      # switches the tested cores off at boot, reboots, then runs the combination test
+sudo bc250-7c finalize
+```
+
+Or pick the core yourself: `sudo bc250-7c park 7` (or `park 3`). If no 7-core set is stable either, try stock CPU
+clocks and voltage before giving up: that is usually the cause.
+</details>
 
 <details>
 <summary><b>The machine froze or went black during the test</b></summary>
@@ -465,6 +492,7 @@ at a time, in order, and checks each APIC ID.
 | Pinned **SHA-256** of the upstream unlock script, checked at install and every run | a changed or tampered script running as root |
 | Refuses if the GPU governor / OC services are already running | two programs talking to the SMU mailbox at once |
 | **Resumable test**: a `.testing` marker per core | a freeze mid-test being forgotten. Next run marks that core BAD |
+| **Combination test** (v1.4): all good cores together, then 7-core fallbacks, with the tested cores off at boot until it passes | a board that passes every solo test but locks up with all cores on |
 | Core-0 boards: opt-in only (`--allow-core0`), core 0 tested first, no unlock after it fails or freezes (v1.3) | running a bad boot core that can't be parked |
 | Kill switches: `/etc/bc250-7c.disable` or `bc250.7c=off` | being locked into the feature |
 
